@@ -74,14 +74,18 @@ def init_db():
 
 # ---------- Telegram API ----------
 async def tg(method: str, token: str, payload: dict | None = None):
+    """Вызов метода Bot API."""
     url = f"https://api.telegram.org/bot{token}/{method}"
     try:
         async with ClientSession() as s:
-            async with s.post(url, json=payload or {}, timeout=aiohttp_timeout()) as r:
+            async with s.post(url, json=payload or {},
+                              timeout=aiohttp.ClientTimeout(total=30)) as r:
                 return await r.json(content_type=None)
+    except asyncio.TimeoutError:
+        return {"ok": False, "description": "Таймаут соединения с Telegram"}
     except Exception as e:
-        log.exception("TG request %s failed", method)
-        return {"ok": False, "description": f"Сеть недоступна: {e}"}
+        return {"ok": False, "description": f"Ошибка сети: {e}"}
+
 
 
 class aiohttp_timeout:
