@@ -17,8 +17,8 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, W
 # ================== КОНФИГ ==================
 BASE_DIR = Path(__file__).resolve().parent
 
-MAIN_BOT_TOKEN = os.getenv("MAIN_BOT_TOKEN", "ВСТАВЬТЕ_ТОКЕН_СЮДА")
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://ваш-адрес-https")
+MAIN_BOT_TOKEN = os.getenv("MAIN_BOT_TOKEN", "9037772685:AAG26wZJoo5LaD7IzNdgLuo-UcNKnl7HTPk")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://bot-1797616597-7395-haxuvcex.bothost.tech")
 PORT = int(os.getenv("PORT", "8080"))
 # ============================================
 
