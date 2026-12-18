@@ -6,12 +6,11 @@
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   body{font-family:-apple-system,'Segoe UI',Roboto,sans-serif;margin:0;background:var(--tg-theme-bg-color,#17212b);color:var(--tg-theme-text-color,#fff);}
-  .screen{padding:14px;max-width:520px;margin:0 auto;}
-  h1{font-size:20px;margin:10px 0;}
-  h2{font-size:18px;margin:8px 0;}
-  p{line-height:1.5;margin:8px 0;}
+  header{padding:10px;display:flex;gap:8px;}
+  .tab{flex:1;padding:10px;border-radius:10px;text-align:center;background:var(--tg-theme-secondary-bg-color,#232e3c);cursor:pointer;}
+  .tab.active{background:var(--tg-theme-button-color,#3390ec);color:var(--tg-theme-button-text-color,#fff);}
+  main{padding:0 10px 20px;}
   .card{background:var(--tg-theme-secondary-bg-color,#232e3c);border-radius:12px;padding:12px;margin-bottom:10px;}
-  .steps{margin:10px 0;padding-left:20px;line-height:1.8;}
   .row{display:flex;align-items:center;gap:8px;}
   .grow{flex:1;}
   button{background:var(--tg-theme-button-color,#3390ec);color:var(--tg-theme-button-text-color,#fff);border:0;border-radius:10px;padding:10px 14px;cursor:pointer;font-size:14px;}
@@ -24,75 +23,66 @@
   .hide{display:none;}
   #modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;}
   #modal .win{width:92%;max-width:480px;max-height:88vh;overflow:auto;background:var(--tg-theme-bg-color);border-radius:14px;padding:14px;}
-  header{display:flex;gap:8px;margin-bottom:12px;}
-  .tab{flex:1;padding:10px;border-radius:10px;text-align:center;background:var(--tg-theme-secondary-bg-color,#232e3c);cursor:pointer;}
-  .tab.active{background:var(--tg-theme-button-color,#3390ec);color:var(--tg-theme-button-text-color,#fff);}
-  code{background:var(--tg-theme-secondary-bg-color,#232e3c);padding:2px 6px;border-radius:6px;}
   a{color:#62bcf9;}
+  .step-title{font-size:18px;font-weight:700;margin:10px 0;}
+  ol li{margin:6px 0;}
 </style>
 </head>
 <body>
-
-<!-- ШАГ 1: подключение бота -->
-<section id="screen-bot" class="screen">
-  <h1>Шаг 1. Создайте бота</h1>
-  <div class="card">
-    <ol class="steps">
-      <li>Откройте <a href="https://t.me/BotFather">@BotFather</a></li>
-      <li>Отправьте команду <code>/newbot</code></li>
-      <li>Придумайте имя и username бота</li>
-      <li>Скопируйте токен вида <code>123456:AA...</code></li>
-      <li>Пришлите токен в чат с этим ботом</li>
-    </ol>
-    <p class="muted">Ваш пост-бот будет публиковать и редактировать записи от имени нового бота, поэтому его нужно добавить администратором в канал.</p>
-  </div>
-  <button onclick="checkToken()">Я отправил токен — проверить</button>
-</section>
-
-<!-- ШАГ 2: добавление канала -->
-<section id="screen-channel" class="screen hide">
-  <h1>Шаг 2. Добавьте канал</h1>
-  <div class="card">
-    <p>Добавьте своего бота администратором канала с правом публикации сообщений, затем укажите канал здесь.</p>
-    <div class="row">
-      <input id="ch-input" class="grow" placeholder="@username или -100...">
-      <button onclick="addChannel()">Добавить</button>
-    </div>
-    <div id="ch-list" style="margin-top:8px;"></div>
-  </div>
-  <button id="btn-go-main" class="hide" onclick="showMain()">Перейти к работе</button>
-</section>
-
-<!-- РАБОЧАЯ ОБЛАСТЬ -->
-<section id="screen-main" class="screen hide">
-  <header>
-    <div class="tab active" id="tab-btn-channels" onclick="switchTab('channels')">Каналы</div>
-    <div class="tab" id="tab-btn-posts" onclick="switchTab('posts')">Посты</div>
-  </header>
-
-  <div id="tab-channels">
+<header class="hide" id="header">
+  <div class="tab active" id="tab-btn-channels" onclick="switchTab('channels')">Каналы</div>
+  <div class="tab" id="tab-btn-posts" onclick="switchTab('posts')">Посты</div>
+</header>
+<main>
+  <!-- Шаг 1: создание бота -->
+  <section id="step-bot">
     <div class="card">
-      <div class="row">
-        <input id="ch-input2" class="grow" placeholder="@username или -100...">
-        <button onclick="addChannel2()">Добавить</button>
-      </div>
-      <div class="muted">Бот должен быть администратором канала с правом публикации.</div>
+      <div class="step-title">Шаг 1. Создайте бота</div>
+      <ol>
+        <li>Откройте <a href="https://t.me/BotFather">@BotFather</a> в Telegram</li>
+        <li>Отправьте команду /newbot</li>
+        <li>Придумайте имя и username бота</li>
+        <li>Скопируйте токен вида 123456:AA...</li>
+        <li>Вставьте токен ниже</li>
+      </ol>
+      <input id="token-input" type="text" placeholder="123456789:AA...">
+      <button class="grow" style="width:100%" onclick="connectToken()">Подключить</button>
+      <div class="muted" id="token-msg"></div>
     </div>
-    <div id="ch-list2"></div>
-  </div>
+  </section>
 
-  <div id="tab-posts" class="hide">
-    <button onclick="openEditor()">Новый пост</button>
-    <div id="post-list" style="margin-top:10px;"></div>
-  </div>
-</section>
+  <!-- Шаг 2: добавление канала -->
+  <section id="step-channel" class="hide">
+    <div class="card">
+      <div class="step-title">Шаг 2. Добавьте канал</div>
+      <div class="muted">Бот должен быть администратором канала с правом публикации.</div>
+      <div class="row"><input id="ch-input" class="grow" placeholder="@username или -100..."><button onclick="addChannel()">Добавить</button></div>
+    </div>
+    <div id="ch-list"></div>
+    <button class="ghost" style="width:100%;margin-top:6px" onclick="skipToWork()">Продолжить без канала</button>
+  </section>
 
-<!-- РЕДАКТОР ПОСТА -->
+  <!-- Рабочая область -->
+  <section id="work" class="hide">
+    <div id="tab-channels">
+      <div class="card">
+        <div class="row"><input id="ch-input2" class="grow" placeholder="@username или -100..."><button onclick="addChannel()">Добавить</button></div>
+        <div class="muted">Бот должен быть администратором канала с правом публикации.</div>
+      </div>
+      <div id="ch-list2"></div>
+    </div>
+    <div id="tab-posts" class="hide">
+      <button onclick="openEditor()" style="width:100%">Новый пост</button>
+      <div id="post-list" style="margin-top:10px;"></div>
+    </div>
+  </section>
+</main>
+
 <div id="modal" class="hide">
   <div class="win">
-    <h2 id="ed-title">Новый пост</h2>
+    <h3 id="ed-title">Новый пост</h3>
     <select id="ed-channel"></select>
-    <textarea id="ed-text" rows="8" placeholder="Текст поста. Поддерживается HTML-разметка: тег b для жирного текста, тег i для курсива"></textarea>
+    <textarea id="ed-text" rows="8" placeholder="Текст поста. Поддерживается HTML-разметка: тег b для жирного, тег i для курсива"></textarea>
     <textarea id="ed-buttons" rows="3" placeholder="Кнопки (по одной в строке): Текст | https://ссылка"></textarea>
     <div class="row">
       <button class="grow" onclick="savePost()">Сохранить</button>
@@ -102,14 +92,14 @@
 </div>
 
 <script>
-const tgApp = window.Telegram.WebApp;
-tgApp.ready(); tgApp.expand();
+const tg = window.Telegram.WebApp;
+tg.ready(); tg.expand();
 let state = null, editingId = null;
 
 async function api(path, method = 'GET', body){
   const r = await fetch('/api' + path, {
     method,
-    headers: {'Content-Type': 'application/json', 'X-Telegram-Init-Data': tgApp.initData || ''},
+    headers: {'Content-Type': 'application/json', 'X-Telegram-Init-Data': tg.initData || ''},
     body: body ? JSON.stringify(body) : undefined
   });
   const data = await r.json().catch(() => ({}));
@@ -117,53 +107,38 @@ async function api(path, method = 'GET', body){
   return data;
 }
 function esc(s){ const d = document.createElement('div'); d.textContent = s ?? ''; return d.innerHTML; }
-function show(id){
-  ['screen-bot','screen-channel','screen-main'].forEach(s =>
-    document.getElementById(s).classList.toggle('hide', s !== id));
-}
 
 async function load(){
   try{ state = await api('/state'); }catch(e){ return; }
-  if(!state.has_token){ show('screen-bot'); return; }
-  if(state.channels.length){ show('screen-main'); renderChannels(); renderPosts(); }
-  else{ show('screen-channel'); renderChannels(); }
+  render();
 }
 
-async function checkToken(){ await load(); }
+function render(){
+  const hasToken = state.has_token;
+  const hasChannel = state.channels.length > 0;
+  document.getElementById('step-bot').classList.toggle('hide', hasToken);
+  document.getElementById('step-channel').classList.toggle('hide', !hasToken || hasChannel);
+  document.getElementById('work').classList.toggle('hide', !hasToken || !hasChannel);
+  document.getElementById('header').classList.toggle('hide', !hasToken || !hasChannel);
+  if(hasToken && hasChannel){
+    document.getElementById('tab-btn-channels').textContent = 'Каналы (' + state.channels.length + ')';
+    document.getElementById('tab-btn-posts').textContent = 'Посты (' + state.posts.length + ')';
+    renderChannels('ch-list2');
+    renderPosts();
+  } else if(hasToken){
+    renderChannels('ch-list');
+  }
+}
 
-function renderChList(elId){
-  const el = document.getElementById(elId);
-  el.innerHTML = state.channels.length ? '' :
-    '<div class="muted">Каналов пока нет. Добавьте первый выше.</div>';
+function renderChannels(listId){
+  const el = document.getElementById(listId);
+  el.innerHTML = state.channels.length ? '' : '<div class="card muted">Каналов пока нет.</div>';
   state.channels.forEach(c => {
     const d = document.createElement('div'); d.className = 'card';
-    d.innerHTML = '<div class="row"><div class="grow">' + esc(c.title) +
-      '<div class="muted">' + esc(c.channel_id) + '</div></div>' +
-      '<button class="danger" onclick="delChannel(' + c.id + ',\'' + elId + '\')">Убрать</button></div>';
+    d.innerHTML = '<div class="row"><div class="grow"><b>' + esc(c.title) + '</b><div class="muted">' + esc(c.channel_id) + '</div></div>' +
+      '<button class="danger" onclick="delChannel(' + c.id + ')">Удалить</button></div>';
     el.appendChild(d);
   });
-}
-function renderChannels(){ renderChList('ch-list'); renderChList('ch-list2'); }
-
-async function addChannelCommon(inputId){
-  const v = document.getElementById(inputId).value.trim();
-  if(!v) return;
-  await api('/channels', 'POST', {channel: v});
-  document.getElementById(inputId).value = '';
-  await load();
-}
-async function addChannel(){ await addChannelCommon('ch-input'); }
-async function addChannel2(){ await addChannelCommon('ch-input2'); }
-
-async function delChannel(id, elId){
-  if(!confirm('Удалить канал и его посты?')) return;
-  await api('/channels/' + id, 'DELETE');
-  await load();
-}
-
-function showMain(){
-  show('screen-main');
-  renderChannels(); renderPosts();
 }
 
 function renderPosts(){
@@ -174,14 +149,47 @@ function renderPosts(){
     const badge = p.status === 'published'
       ? '<span class="badge pub">опубликован</span>' : '<span class="badge">черновик</span>';
     const d = document.createElement('div'); d.className = 'card';
-    d.innerHTML = '<div class="row"><div class="grow"><div>' + badge + ' ' + esc(ch ? ch.title : '?') +
-      '</div><div class="muted">' + esc((p.text || '').slice(0, 80)) + '</div></div></div>' +
+    d.innerHTML = '<div class="row"><div class="grow"><div>' + badge + ' <b>' + esc(ch ? ch.title : '?') + '</b></div>' +
+      '<div class="muted">' + esc((p.text || '').slice(0, 80)) + '</div></div></div>' +
       '<div class="row" style="margin-top:8px">' +
       '<button class="grow" onclick="openEditor(' + p.id + ')">Редактировать</button>' +
       (p.status === 'draft' ? '<button onclick="publish(' + p.id + ')">Опубликовать</button>' : '') +
-      '</div>';
+      '<button class="danger" onclick="delPost(' + p.id + ')">Удалить</button></div>';
     el.appendChild(d);
   });
+}
+
+async function connectToken(){
+  const token = document.getElementById('token-input').value.trim();
+  const msg = document.getElementById('token-msg');
+  if(!token){ msg.textContent = 'Введите токен'; return; }
+  msg.textContent = 'Проверяю...';
+  try{
+    const res = await api('/connect', 'POST', {token});
+    msg.textContent = 'Бот @' + res.username + ' подключён';
+    await load();
+  }catch(e){ msg.textContent = ''; }
+}
+
+async function addChannel(){
+  const input = document.getElementById('step-channel').classList.contains('hide') ? 'ch-input2' : 'ch-input';
+  const v = document.getElementById(input).value.trim();
+  if(!v) return;
+  await api('/channels', 'POST', {channel: v});
+  document.getElementById(input).value = '';
+  await load();
+}
+
+async function delChannel(id){
+  if(!confirm('Удалить канал и его посты?')) return;
+  await api('/channels/' + id, 'DELETE');
+  await load();
+}
+
+function skipToWork(){
+  document.getElementById('step-channel').classList.add('hide');
+  document.getElementById('work').classList.remove('hide');
+  document.getElementById('header').classList.remove('hide');
 }
 
 function switchTab(t){
@@ -196,12 +204,10 @@ function openEditor(id){
   const p = id ? state.posts.find(x => x.id === id) : null;
   document.getElementById('ed-title').textContent = p ? 'Редактирование поста' : 'Новый пост';
   const sel = document.getElementById('ed-channel');
-  sel.innerHTML = state.channels.map(c =>
-    '<option value="' + c.id + '">' + esc(c.title) + '</option>').join('');
+  sel.innerHTML = state.channels.map(c => '<option value="' + c.id + '">' + esc(c.title) + '</option>').join('');
   if(p) sel.value = p.channel_ref;
   document.getElementById('ed-text').value = p ? p.text : '';
-  document.getElementById('ed-buttons').value =
-    p ? (p.buttons || []).map(b => b[0] + ' | ' + b[1]).join('\n') : '';
+  document.getElementById('ed-buttons').value = p ? (p.buttons || []).map(b => b[0] + ' | ' + b[1]).join('\n') : '';
   document.getElementById('modal').classList.remove('hide');
 }
 function closeEditor(){ document.getElementById('modal').classList.add('hide'); }
@@ -209,8 +215,7 @@ function closeEditor(){ document.getElementById('modal').classList.add('hide'); 
 function parseButtons(){
   return document.getElementById('ed-buttons').value.split('\n')
     .map(s => s.trim()).filter(Boolean)
-    .map(line => { const parts = line.split('|'); return [
-      (parts[0] || 'Кнопка').trim(), (parts[1] || '').trim()]; })
+    .map(line => { const [t, u] = line.split('|').map(x => x.trim()); return [t || 'Кнопка', u || '']; })
     .filter(b => b[1].startsWith('http'));
 }
 
@@ -237,6 +242,12 @@ async function savePost(){
 async function publish(id){
   await api('/posts/' + id + '/publish', 'POST');
   alert('Опубликовано');
+  await load();
+}
+
+async function delPost(id){
+  if(!confirm('Удалить пост?')) return;
+  await api('/posts/' + id, 'DELETE');
   await load();
 }
 
