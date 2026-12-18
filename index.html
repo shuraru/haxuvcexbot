@@ -80,6 +80,11 @@ async function api(path, method = 'GET', body){
     headers: {'Content-Type': 'application/json', 'X-Telegram-Init-Data': tg.initData || ''},
     body: body ? JSON.stringify(body) : undefined
   });
+  if(r.status === 401){
+    const msg = await r.text();
+    alert('Открой меню через кнопку «Главное меню» в самом боте в Telegram, а не в браузере.\n\n' + msg);
+    throw new Error('unauthorized');
+  }
   const data = await r.json().catch(() => ({}));
   if(!r.ok){ alert(data.error || 'Ошибка ' + r.status); throw new Error(data.error); }
   return data;
@@ -87,7 +92,8 @@ async function api(path, method = 'GET', body){
 function esc(s){ const d = document.createElement('div'); d.textContent = s ?? ''; return d.innerHTML; }
 
 async function load(){
-  try{ state = await api('/state'); }catch(e){ return; }
+  try{ state = await api('/state'); }
+  catch(e){ console.error(e); return; }
   document.getElementById('no-token').classList.toggle('hide', state.has_token);
   document.querySelector('header').style.visibility = state.has_token ? 'visible' : 'hidden';
   if(state.has_token){ renderChannels(); renderPosts(); }
@@ -130,7 +136,8 @@ function renderPosts(){
       <div class="muted">${esc((p.text || '').slice(0, 80))}</div></div></div>
       <div class="row" style="margin-top:8px">
         <button class="grow" onclick="openEditor(${p.id})">✏️ Редактировать</button>
-        ${p.status === 'draft' ? `<button onclick="publish(${p.id})">🚀 Опубликовать</button>` : ''}
+        <button class="danger" onclick="deletePost(${p.id})">🗑</button>
+        ${p.status === 'draft' ? `<button onclick="publish(${p.id})">🚀</button>` : ''}
       </div>`;
     el.appendChild(d);
   });
@@ -149,6 +156,7 @@ function openEditor(id){
   document.getElementById('ed-title').textContent = p ? 'Редактирование поста' : 'Новый пост';
   const sel = document.getElementById('ed-channel');
   sel.innerHTML = state.channels.map(c => `<option value="${c.id}">${esc(c.title)}</option>`).join('');
+  if(p) sel.value = p.channel_ref;
   document.getElementById('ed-text').value = p ? p.text : '';
   document.getElementById('ed-buttons').value = p ? (p.buttons || []).map(b => b[0] + ' | ' + b[1]).join('\n') : '';
   document.getElementById('modal').classList.remove('hide');
@@ -185,6 +193,12 @@ async function savePost(){
 async function publish(id){
   await api('/posts/' + id + '/publish', 'POST');
   alert('Опубликовано 🚀');
+  await load();
+}
+
+async function deletePost(id){
+  if(!confirm('Удалить пост?')) return;
+  await api('/posts/' + id, 'DELETE');
   await load();
 }
 
