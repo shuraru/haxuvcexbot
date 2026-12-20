@@ -1,60 +1,68 @@
-# Video Download Bot (server edition)
+# video_bot — Telegram-бот для скачивания видео
 
-Бот для скачивания видео из TikTok / Instagram / YouTube.
-Выбор качества, аудио (mp3/m4a), фрагменты, плейлисты, статистика,
-прямые ссылки на файлы, лимиты и защита.
+TikTok, Instagram, YouTube. Выбор качества по реальным форматам, аудио
+mp3/m4a, фрагменты, плейлисты, живой прогресс, статистика, прямые ссылки
+на файлы.
 
-## Установка на сервер
+## Установка на сервер (long polling — самый простой путь)
 
-    sudo useradd -m -s /bin/bash videobot
-    sudo mkdir -p /opt/videobot && sudo chown videobot:videobot /opt/videobot
-    # залить файлы в /opt/videobot
-    sudo apt install -y python3-pip ffmpeg
-    cd /opt/videobot
-    pip3 install -r requirements.txt
-    cp .env.example .env && nano .env   # вписать MAIN_BOT_TOKEN
+```bash
+sudo mkdir -p /opt/videobot
+# залить файлы проекта в /opt/videobot
+cd /opt/videobot
+cp .env.example .env && nano .env        # вписать MAIN_BOT_TOKEN
+sudo apt update && sudo apt install -y python3-pip ffmpeg
+pip3 install -r requirements.txt
 
-## Запуск как сервис
+sudo cp videobot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now videobot
+journalctl -u videobot -f                # лог в реальном времени
+```
 
-    sudo cp videobot.service /etc/systemd/system/
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now videobot
-    journalctl -u videobot -f          # лог в реальном времени
+Бот сам поднимается после падения и перезагрузки сервера.
+В сервисе указан User=videobot — создайте пользователя, если запускаете
+не от себя: `sudo adduser --disabled-password --gecos "" videobot`.
 
-Не забудь: sudo chown -R videobot:videobot /opt/videobot после заливки файлов.
+## Через Docker (вместо systemd)
 
-## Конфиг (.env)
+```bash
+docker build -t video-bot .
+docker run -d --name video-bot --env-file .env -p 8080:8080 video-bot
+```
 
-- MAIN_BOT_TOKEN — токен бота из @BotFather (обязательно)
-- COOKIES_FILE — путь к cookies.txt для YouTube/Instagram
-- PUBLIC_URL — https://домен, включает прямые ссылки на файлы (24 ч)
-- WEBHOOK_URL — полный URL вебхука (https://домен:порт/webhook);
-  если пусто — long polling (нормальный режим без сертификата)
-- MAX_FILE_MB — лимит размера файла для отправки (по умолчанию 50 — лимит Telegram для ботов)
-- MAX_CACHE_MB — максимум места под кэш файлов (по умолчанию 1000)
-- DOWNLOADS_PER_HOUR — лимит скачиваний на пользователя
-- BLACKLIST_DOMAINS — домены через запятую, которые бот отклоняет
+В образ уже вшиты **yt-dlp и ffmpeg** — ошибка
+`FileNotFoundError: yt-dlp` в этом образе невозможна, потому что
+requirements.txt (с yt-dlp) ставится слоем RUN ещё при сборке.
+Проверка внутри контейнера:
+`docker exec -it video-bot yt-dlp --version`
 
-## Команды бота
+## HTTPS и вебхук
 
-- /start, /help — справка
-- /stats — статистика скачиваний
+- Вебхук Telegram принимает **только HTTPS**. Если домена с сертификатом
+  нет — оставьте long polling (не заполняйте WEBHOOK_URL), это полноценный
+  режим, ничего ограничивать не нужно.
+- `WEBHOOK_SECRET` — любая случайная строка; Telegram прикладывает её к
+  каждому запросу, бот проверяет заголовок и отбрасывает чужие.
 
-## Синтаксис ссылок
+## Прямые ссылки на файлы
 
-    https://youtu.be/xxx            — меню качества
-    https://youtu.be/xxx 1:20-2:05  — только фрагмент
-    https://youtu.be/xxx #3         — третье видео плейлиста
-    две-пять ссылок в одном сообщении — пакетная обработка
+Заполните `PUBLIC_URL` (например, https://bot.example.com) — к каждому
+файлу бот будет прикладывать ссылку на 24 часа. Лимит Telegram в 50 МБ
+перестаёт быть потолком: даже «не поместившийся» файл можно забрать по
+ссылке. Нужен открытый порт (PORT, по умолчанию 8080) — в файрволе
+(`ufw allow 8080`) и в панели хостера.
 
-## Docker
+## Возможности в чате
 
-    docker build -t video-bot .
-    docker run --env-file .env -p 8080:8080 video-bot
-
-## Порты и HTTPS
-
-- Telegram принимает вебхуки только по HTTPS. Без сертификата оставь
-  WEBHOOK_URL пустым — бот будет работать через long polling.
-- Для прямых ссылок открой порт: sudo ufw allow 8080
-  (и проверь, что он открыт в панели хостера).
+- Кнопки качества строятся из реально доступных форматов видео
+- `⚡️ Лучшее` и `🎵 Аудио mp3` (или m4a, если ffmpeg не установлен)
+- Фрагмент: `ссылка 1:20-2:05`
+- Плейлист: `ссылка #3` или `#3-5`
+- До 5 ссылок одним сообщением, качаются параллельно
+- `/stats` — статистика скачиваний (SQLite, файл stats.db)
+- Кнопки «умирают» после клика, повторный клик игнорируется,
+  недоступное качество подсказывает список доступных высот
+- Лимит скачиваний на пользователя (DOWNLOADS_PER_HOUR) и чёрный список
+  доменов (BLACKLIST_DOMAINS)
+- Кэш файлов чистится по квоте MAX_CACHE_MB и по возрасту (2 часа)
