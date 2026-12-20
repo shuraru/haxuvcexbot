@@ -1,17 +1,27 @@
 # -*- coding: utf-8 -*-
 """
 Telegram-бот для скачивания видео из TikTok, Instagram и YouTube.
-Качество на выбор (inline-кнопки), извлечение аудио в mp3.
 Без aiogram — только aiohttp + yt-dlp.
+
+Возможности:
+- меню качества строится из РЕАЛЬНО доступных форматов видео;
+- извлечение аудио в mp3 (нужен ffmpeg);
+- после нажатия кнопки меню удаляется — повторно нажать нельзя;
+- если выбранного качества нет (устарело/сбой) — бот показывает ошибку;
+- параллельная обработка нескольких ссылок;
+- лимиты размера, таймауты, автоматическая чистка временных файлов.
 """
 
 import asyncio
+import json
 import logging
 import os
+import re
+import shutil
 import sys
 import tempfile
-import re
 import time
+import uuid
 
 import aiohttp
 from aiohttp import web
@@ -42,10 +52,11 @@ load_env()
 TOKEN = os.getenv("MAIN_BOT_TOKEN", "").strip()
 COOKIES_FILE = os.getenv("COOKIES_FILE", "").strip()
 
-# Лимиты, МБ
-LIMIT_VIDEO = 50
-LIMIT_VIDEO_1080 = 100
-LIMIT_AUDIO = 30
+VIDEO_LIMIT_MB = 50    # обычное видео
+HD_LIMIT_MB = 100      # 1080p и выше
+AUDIO_LIMIT_MB = 30    # извлечённый mp3
+DL_TIMEOUT = 600       # секунд на скачивание
+INFO_TIMEOUT = 90      # секунд на запрос информации о видео
 
 logging.basicConfig(
     level=logging.INFO,
@@ -59,6 +70,22 @@ if not TOKEN:
     sys.exit(1)
 
 API = f"https://api.telegram.org/bot{TOKEN}"
+
+FFMPEG = shutil.which("ffmpeg") is not None
+if not FFMPEG:
+    log.warning("ffmpeg не найден — извлечение аудио будет недоступно")
+
+# ---------- Качества ----------
+
+QUALITY_ORDER = [2160, 1440, 1080, 720, 480, 360]
+QUALITY_LABEL = {
+    2160: "2160p (4K)",
+    1440: "1440p (2K)",
+    1080: "1080p (Full HD)",
+    720: "720p",
+    480: "480p",
+    360: "360p",
+}
 
 # ---------- Telegram API ----------
 
@@ -79,11 +106,8 @@ async def tg(method: str, payload: dict | None = None, timeout: int = 60) -> dic
         return {"ok": False, "description": f"Ошибка сети: {e}"}
 
 
-async def send_message(chat_id: int, text: str, reply_to: int | None = None,
-                       reply_markup: dict | None = None) -> dict:
-    payload = {"chat_id": chat_id, "text": text}
-    if reply_to:
-        payload["reply_to_message_id"] = reply_to
+async def send_message(chat_id: int, text: str, reply_markup: dict | None = None) -> dict:
+    payload = {"chat_id": chat_id, "text": text[:4000]}
     if reply_markup:
         payload["reply_markup"] = reply_markup
     return await tg("sendMessage", payload)
@@ -93,82 +117,32 @@ async def send_chat_action(chat_id: int, action: str = "typing") -> None:
     await tg("sendChatAction", {"chat_id": chat_id, "action": action})
 
 
-def inline_kb(rows: list[list[tuple[str, str]]]) -> dict:
-    return {"inline_keyboard": [
-        [{"text": t, "callback_data": d} for t, d in row] for row in rows
-    ]}
+async def answer_cb(cb_id: str, text: str = "", alert: bool = False) -> None:
+    await tg("answerCallbackQuery", {
+        "callback_query_id": cb_id,
+        "text": text[:200],
+        "show_alert": alert,
+    })
 
 
-QUALITIES = {
-    "1080": ("🎬 1080p", "bestvideo[height<=1080]+bestaudio/best[height<=1080]", LIMIT_VIDEO_1080, "1080p"),
-    "720":  ("🎬 720p",  "bestvideo[height<=720]+bestaudio/best[height<=720]",   LIMIT_VIDEO,      "720p"),
-    "480":  ("🎬 480p",  "bestvideo[height<=480]+bestaudio/best[height<=480]",   LIMIT_VIDEO,      "480p"),
-    "360":  ("🎬 360p",  "bestvideo[height<=360]+bestaudio/best[height<=360]",   LIMIT_VIDEO,      "360p"),
-    "best": ("⚡️ Лучшее", "bestvideo+bestaudio/best",                             LIMIT_VIDEO_1080, "HD"),
-}
+# ---------- Состояние задач ----------
 
-# chat_id -> последняя ссылка (для кнопок под файлом)
-stored_url: dict[int, str] = {}
+# tid -> {"url":..., "title":..., "heights": set(int), "ts": float}
+TASKS: dict[str, dict] = {}
+# "tid|choice" — уже обработанные нажатия (защита от двойного клика)
+PROCESSED: set[str] = set()
 
 
-def quality_keyboard(url: str) -> dict:
-    rows: list[list[tuple[str, str]]] = []
-    row = []
-    for qid, (label, _, _, _) in QUALITIES.items():
-        row.append((label, f"q|{qid}|{url}"))
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([("🎵 Аудио (mp3)", f"audio|{url}")])
-    return inline_kb(rows)
-
-
-async def send_file(chat_id: int, path: str, kind: str, url: str,
-                    reply_to: int | None = None) -> dict:
-    """Отправляет видео или аудио с кнопками смены решения. kind: 'video' | 'audio'."""
-    method = "sendVideo" if kind == "video" else "sendAudio"
-    ctype = "video/mp4" if kind == "video" else "audio/mpeg"
-    form = aiohttp.FormData()
-    form.add_field("chat_id", str(chat_id))
-    if kind == "video":
-        form.add_field("supports_streaming", "true")
-    if reply_to:
-        form.add_field("reply_to_message_id", str(reply_to))
-    form.add_field(
-        "reply_markup",
-        inline_kb([
-            [("🔄 Другое качество", f"menu|{url}")],
-            [("🎵 Аудио (mp3)", f"audio|{url}")],
-        ]),
-    )
-    with open(path, "rb") as f:
-        form.add_field(kind, f, filename=os.path.basename(path), content_type=ctype)
-        async with session.post(
-            f"{API}/{method}",
-            data=form,
-            timeout=aiohttp.ClientTimeout(total=600),
-        ) as r:
-            return await r.json(content_type=None)
-
-
-# ---------- Скачивание ----------
-
-TMP_ROOT = os.path.join(tempfile.gettempdir(), "dl_bot_files")
-os.makedirs(TMP_ROOT, exist_ok=True)
-
-URL_RE = re.compile(r"(https?://\S+|www\.\S+)", re.I)
+def yt_common_args() -> list[str]:
+    args = ["yt-dlp", "--no-warnings", "--no-playlist", "--windows-filenames"]
+    if COOKIES_FILE and os.path.isfile(COOKIES_FILE):
+        args += ["--cookies", COOKIES_FILE]
+    return args
 
 
 def extract_url(text: str) -> str | None:
-    m = URL_RE.search(text)
-    if not m:
-        return None
-    u = m.group(1)
-    if u.startswith("www."):
-        u = "https://" + u
-    return u
+    m = re.search(r"(https?://\S+|www\.\S+)", text)
+    return m.group(0) if m else None
 
 
 def platform(url: str) -> str:
@@ -179,174 +153,373 @@ def platform(url: str) -> str:
         return "Instagram"
     if "youtu" in u:
         return "YouTube"
-    return "этой платформе"
+    return "по ссылке"
 
 
-def build_cmd(url: str, workdir: str, quality_id: str, audio: bool) -> list[str]:
-    cmd = [
-        "yt-dlp",
-        "--no-warnings",
-        "--no-playlist",
-        "--windows-filenames",
-        "-o", os.path.join(workdir, "%(title).60s.%(ext)s"),
-    ]
-    if audio:
-        cmd += [
-            "-f", "bestaudio/best",
-            "--extract-audio",
-            "--audio-format", "mp3",
-            "--audio-quality", "0",
-        ]
-    else:
-        cmd += ["-f", QUALITIES[quality_id][1]]
-    if COOKIES_FILE and os.path.isfile(COOKIES_FILE):
-        cmd += ["--cookies", COOKIES_FILE]
-    cmd.append(url)
-    return cmd
+# ---------- Запуск процессов yt-dlp ----------
 
 
-async def run_ytdlp(cmd: list[str], workdir: str, timeout: int = 600) -> str | None:
-    """Запускает yt-dlp, возвращает путь к скачанному файлу или None."""
-    log.info(f"Запуск: {' '.join(cmd)}")
+async def run_cmd(args: list[str], timeout: int):
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except FileNotFoundError:
-        raise
-    try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         proc.kill()
-        log.error("yt-dlp превысил таймаут, процесс убит")
+        await proc.wait()
+        return None, b"", b"timeout"
+    return proc.returncode, stdout, stderr
+
+
+# ---------- Информация о видео: какие качества реально есть ----------
+
+
+async def fetch_info(url: str) -> dict | None:
+    args = yt_common_args() + ["--dump-single-json", url]
+    log.info(f"Запрос информации: {' '.join(args)}")
+    code, stdout, stderr = await run_cmd(args, INFO_TIMEOUT)
+    if code != 0:
+        log.error(f"yt-dlp (info) ошибка: {stderr.decode(errors='ignore')[-800:]}")
         return None
-    if proc.returncode != 0:
-        err = stderr.decode(errors="ignore")
-        log.error(f"yt-dlp ошибка: {err}")
-        return None
-    files = [os.path.join(workdir, f) for f in os.listdir(workdir)]
-    files = [f for f in files if os.path.isfile(f)]
-    if not files:
-        return None
-    return max(files, key=os.path.getmtime)
-
-
-# ---------- Обработка ----------
-
-
-async def process_download(chat_id: int, url: str, quality_id: str | None,
-                           audio: bool, reply_to: int | None = None) -> None:
-    plat = platform(url)
-    if audio:
-        await send_message(chat_id, f"🎵 Извлекаю аудио из {plat}…")
-    else:
-        label = QUALITIES[quality_id][0] if quality_id in QUALITIES else "⚡️ Лучшее"
-        await send_message(chat_id, f"⬇️ Скачиваю {label} с {plat}…")
-    action = "record_voice" if audio else "upload_video"
-    await send_chat_action(chat_id, action)
-
-    async def keep_alive():
-        try:
-            while True:
-                await asyncio.sleep(5)
-                await send_chat_action(chat_id, action)
-        except asyncio.CancelledError:
-            pass
-
-    ka = asyncio.create_task(keep_alive())
-    workdir = tempfile.mkdtemp(prefix="job_", dir=TMP_ROOT)
     try:
-        cmd = build_cmd(url, workdir, quality_id or "best", audio)
-        try:
-            path = await run_ytdlp(cmd, workdir)
-        except FileNotFoundError:
-            await send_message(
-                chat_id,
-                "На сервере не установлена программа yt-dlp.\n"
-                "Установи: pip install yt-dlp\n"
-                "Для извлечения аудио также нужен ffmpeg.",
+        data = json.loads(stdout.decode(errors="ignore"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if data.get("_type") == "playlist":
+        entries = data.get("entries") or []
+        data = entries[0] if entries else {}
+    return data or None
+
+
+def available_labels(info: dict) -> list[tuple[int, int]]:
+    """[(реальная высота, метка кнопки)], отсортировано по убыванию реальной высоты.
+
+    Для каждого стандартного качества берём наивысший реально существующий
+    формат, который не выше него; одинаковые реальная высота не даёт
+    двух кнопок.
+    """
+    heights = sorted({
+        int(f["height"]) for f in (info.get("formats") or []) if f.get("height")
+    })
+    mapping: dict[int, int] = {}  # реальная высота -> метка
+    for h in QUALITY_ORDER:
+        cands = [x for x in heights if x <= h]
+        if cands:
+            actual = max(cands)
+            if actual not in mapping:
+                mapping[actual] = h
+    items = sorted(mapping.items(), key=lambda kv: -kv[0])
+    return items[:4]  # максимум 4 кнопки качества
+
+
+def quality_keyboard(tid: str, info: dict) -> tuple[str, list[dict]]:
+    title = (info.get("title") or "видео").strip()
+    rows = []
+    for actual, label in available_labels(info):
+        rows.append([{
+            "text": f"🎬 {QUALITY_LABEL[label]}",
+            "callback_data": f"q|{tid}|{label}",
+        }])
+    rows.append([{"text": "⚡️ Лучшее доступное", "callback_data": f"q|{tid}|best"}])
+    if FFMPEG:
+        rows.append([{"text": "🎵 Аудио (mp3)", "callback_data": f"q|{tid}|audio"}])
+    return title, rows
+
+
+# ---------- Скачивание ----------
+
+
+def limit_mb(choice) -> int:
+    if choice == "audio":
+        return AUDIO_LIMIT_MB
+    if choice == "best" or (isinstance(choice, int) and choice >= 1080):
+        return HD_LIMIT_MB
+    return VIDEO_LIMIT_MB
+
+
+def format_args(choice) -> list[str]:
+    if choice == "best":
+        return ["-f", "mp4/best[ext=mp4]/best"]
+    if choice == "audio":
+        return ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
+    return ["-f", f"best[height<={choice}][ext=mp4]/best[height<={choice}]/mp4/best[ext=mp4]/best"]
+
+
+async def download_file(url: str, choice) -> tuple[str | None, bool]:
+    """Качает файл в отдельную временную папку. Возвращает (путь, timed_out)."""
+    tmp = tempfile.mkdtemp(prefix=f"dl_{uuid.uuid4().hex[:8]}_")
+    cmd = yt_common_args() + [
+        "--max-filesize", f"{limit_mb(choice)}M",
+        "-o", os.path.join(tmp, "%(title).80s.%(ext)s"),
+    ] + format_args(choice) + [url]
+    log.info(f"Скачивание [{choice}]: {' '.join(cmd)}")
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=DL_TIMEOUT)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None, True
+    if proc.returncode != 0:
+        log.error(f"yt-dlp ошибка: {stderr.decode(errors='ignore')[-800:]}")
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None, False
+    files = [os.path.join(tmp, f) for f in os.listdir(tmp)]
+    if not files:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None, False
+    return max(files, key=os.path.getmtime), False
+
+
+async def send_file(chat_id: int, path: str, choice, title: str) -> dict:
+    method = "sendAudio" if choice == "audio" else "sendVideo"
+    content_type = "audio/mpeg" if choice == "audio" else "video/mp4"
+    form = aiohttp.FormData()
+    form.add_field("chat_id", str(chat_id))
+    if choice == "audio":
+        form.add_field("title", (title or "Аудио")[:60])
+    else:
+        form.add_field("supports_streaming", "true")
+    with open(path, "rb") as f:
+        form.add_field(
+            method[4:].lower(),
+            f,
+            filename=os.path.basename(path),
+            content_type=content_type,
+        )
+        async with session.post(
+            f"{API}/{method}",
+            data=form,
+            timeout=aiohttp.ClientTimeout(total=300),
+        ) as r:
+            result = await r.json(content_type=None)
+    if result.get("ok"):
+        return result
+    log.warning(f"{method} не удался: {result.get('description', '')} — пробую документом")
+    form2 = aiohttp.FormData()
+    form2.add_field("chat_id", str(chat_id))
+    with open(path, "rb") as f:
+        form2.add_field(
+            "document",
+            f,
+            filename=os.path.basename(path),
+            content_type=content_type,
+        )
+        async with session.post(
+            f"{API}/sendDocument",
+            data=form2,
+            timeout=aiohttp.ClientTimeout(total=300),
+        ) as r:
+            return await r.json(content_type=None)
+
+
+def human_size(n: int) -> str:
+    n = float(n)
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if n < 1024 or unit == "ГБ":
+            return f"{n:.1f} {unit}" if unit != "Б" else f"{int(n)} {unit}"
+        n /= 1024
+    return f"{n:.1f} ГБ"
+
+
+def choice_label(choice) -> str:
+    if choice == "audio":
+        return "Аудио (mp3)"
+    if choice == "best":
+        return "Лучшее"
+    return QUALITY_LABEL.get(choice, str(choice))
+
+
+# ---------- Обработка выбранного качества ----------
+
+
+async def process_choice(task: dict, choice, chat_id: int, menu_msg_id: int) -> None:
+    """Скачивание после нажатия кнопки. menu_msg_id — сообщение с кнопками."""
+    url, title = task["url"], task["title"]
+
+    await send_chat_action(
+        chat_id, "upload_voice" if choice == "audio" else "upload_video"
+    )
+    try:
+        path, timed_out = await download_file(url, choice)
+    except FileNotFoundError:
+        await tg("editMessageText", {
+            "chat_id": chat_id, "message_id": menu_msg_id,
+            "text": "⚠ Не установлена программа yt-dlp: pip install yt-dlp",
+        })
+        return
+
+    if path is None and timed_out:
+        await tg("editMessageText", {
+            "chat_id": chat_id, "message_id": menu_msg_id,
+            "text": "⚠ Скачивание зависло и было прервано по таймауту. Попробуй ещё раз.",
+        })
+        return
+    if path is None:
+        await tg("editMessageText", {
+            "chat_id": chat_id, "message_id": menu_msg_id,
+            "text": "⚠ Не получилось скачать. Возможные причины:\n"
+                    "— ссылка приватная или удалена;\n"
+                    "— платформа просит авторизацию (COOKIES_FILE в .env);\n"
+                    "— файл больше лимита Telegram.\n\n"
+                    "Попробуй другое качество или другую ссылку.",
+        })
+        return
+
+    size = os.path.getsize(path)
+
+    # лимит по факту
+    if size > limit_mb(choice) * 1024 * 1024:
+        await tg("editMessageText", {
+            "chat_id": chat_id, "message_id": menu_msg_id,
+            "text": f"⚠ Файл ({human_size(size)}) больше лимита Telegram.\n"
+                    f'Скачай на компьютере: yt-dlp "{url}"',
+        })
+        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        return
+
+    result = await send_file(chat_id, path, choice, title)
+    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+    if result.get("ok"):
+        await tg("editMessageText", {
+            "chat_id": chat_id, "message_id": menu_msg_id,
+            "text": f"✅ Готово: «{title}» — {choice_label(choice)} "
+                    f"({human_size(size)}), {platform(url)}.",
+        })
+    else:
+        await tg("editMessageText", {
+            "chat_id": chat_id, "message_id": menu_msg_id,
+            "text": "⚠ Отправка не удалась (файл мог не влезть в лимит Telegram).\n"
+                    f'Скачай на компьютере: yt-dlp "{url}"',
+        })
+
+
+# ---------- Меню качества ----------
+
+
+async def show_menu(chat_id: int, url: str) -> None:
+    info = await fetch_info(url)
+    if not info:
+        await send_message(
+            chat_id,
+            "Не смог получить данные о видео. Возможные причины:\n"
+            "— ссылка приватная, удалена или с ограничением по возрасту;\n"
+            "— платформа просит авторизацию (COOKIES_FILE в .env).\n\n"
+            "Проверь ссылку и попробуй ещё раз.",
+        )
+        return
+
+    tid = uuid.uuid4().hex
+    TASKS[tid] = {
+        "url": url,
+        "title": (info.get("title") or "видео").strip(),
+        "heights": {int(f["height"]) for f in (info.get("formats") or []) if f.get("height")},
+        "ts": time.time(),
+    }
+    title, rows = quality_keyboard(tid, info)
+    labels = ", ".join(
+        QUALITY_LABEL[label] for _, label in available_labels(info)
+    ) or "точное качество определить не удалось — есть «Лучшее»"
+    await send_message(
+        chat_id,
+        f"🎬 «{title}»\nДоступно: {labels}\n\nВыбери формат:",
+        reply_markup={"inline_keyboard": rows},
+    )
+
+
+# ---------- Callback-кнопки ----------
+
+
+async def handle_callback(q: dict) -> None:
+    cb_id = q["id"]
+    data = q.get("data") or ""
+    msg = q.get("message") or {}
+    chat_id = msg.get("chat", {}).get("id")
+    msg_id = msg.get("message_id")
+
+    if not data.startswith("q|") or chat_id is None:
+        await answer_cb(cb_id)
+        return
+
+    _, tid, choice_raw = data.split("|", 2)
+
+    task = TASKS.get(tid)
+    if not task:
+        await answer_cb(cb_id, "Ссылка устарела — пришли её заново", alert=True)
+        return
+
+    key = f"{tid}|{choice_raw}"
+    if key in PROCESSED:
+        await answer_cb(cb_id, "Этот выбор уже обработан 🙂")
+        return
+
+    # аудио без ffmpeg — ошибка, кнопки остаются
+    if choice_raw == "audio" and not FFMPEG:
+        await answer_cb(
+            cb_id,
+            "ffmpeg не установлен — извлечь аудио нельзя.\nУстанови: winget install ffmpeg",
+            alert=True,
+        )
+        return
+
+    # качества нет в списке стандартных — ошибка
+    if choice_raw.isdigit():
+        h = int(choice_raw)
+        if h not in QUALITY_ORDER:
+            await answer_cb(cb_id, "Неизвестное качество.", alert=True)
+            return
+        cands = [x for x in task["heights"] if x <= h]
+        if not cands:
+            await answer_cb(
+                cb_id,
+                f"Качество {QUALITY_LABEL[h]} недоступно у этого видео — выбери из списка.",
+                alert=True,
             )
             return
-        finally:
-            ka.cancel()
 
-        if path is None:
-            await send_message(
-                chat_id,
-                f"Не получилось скачать с {plat}. Возможные причины:\n"
-                "— ссылка приватная или удалена;\n"
-                "— платформа просит авторизацию "
-                "(иногда нужен файл cookies, переменная COOKIES_FILE);\n"
-                "— выбранное качество недоступно для этого видео.\n\n"
-                "Попробуй ещё раз или другое качество.",
-            )
-            return
+    # помечаем обработанным ДО всего остального — двойной клик бесполезен
+    PROCESSED.add(key)
 
-        size_mb = os.path.getsize(path) / (1024 * 1024)
-        limit = (LIMIT_AUDIO if audio
-                 else QUALITIES.get(quality_id, (None, None, LIMIT_VIDEO_1080))[2])
-        if size_mb > limit:
-            await send_message(
-                chat_id,
-                f"Файл весит {size_mb:.0f} МБ — больше лимита {limit} МБ "
-                "для отправки ботом. Скачай напрямую на компьютере:\n"
-                f"yt-dlp -f mp4 \"{url}\"\n"
-                "(для аудио добавь ключ -x --audio-format mp3)",
-            )
-            return
-
-        result = await send_file(chat_id, path, "audio" if audio else "video", url,
-                                 reply_to=reply_to)
-        if not result.get("ok"):
-            desc = result.get("description", "")
-            log.warning(f"send{('Audio' if audio else 'Video')} не удался: {desc}")
-            await send_message(
-                chat_id,
-                "Файл не отправился (скорее всего, превышен лимит Telegram). "
-                "Скачай напрямую на компьютере:\n"
-                f"yt-dlp -f mp4 \"{url}\"",
-            )
-        else:
-            what = "аудио (mp3)" if audio else "видео"
-            await send_message(chat_id, f"Готово! {what.capitalize()} из {plat}.")
-    finally:
-        try:
-            for f in os.listdir(workdir):
-                try:
-                    os.remove(os.path.join(workdir, f))
-                except OSError:
-                    pass
-            os.rmdir(workdir)
-        except OSError:
-            pass
+    await answer_cb(cb_id)
+    # кнопки исчезают: меню превращается в статус скачивания
+    await tg("editMessageText", {
+        "chat_id": chat_id, "message_id": msg_id,
+        "text": f"⏬ Скачиваю: {choice_label(choice_raw)}…",
+    })
+    choice = int(choice_raw) if choice_raw.isdigit() else choice_raw
+    asyncio.create_task(process_choice(task, choice, chat_id, msg_id))
 
 
-async def handle_message(msg: dict) -> None:
+# ---------- Обработка апдейтов ----------
+
+
+async def handle_update(update: dict) -> None:
+    msg = update.get("message")
+    if not msg:
+        return
     chat_id = msg["chat"]["id"]
     text = (msg.get("text") or "").strip()
 
     if text.startswith("/start"):
         await send_message(
             chat_id,
-            "👋 Привет! Пришли ссылку на видео из TikTok, Instagram или YouTube.\n\n"
-            "После ссылки выбери качество кнопками:\n"
-            "🎬 1080p / 720p / 480p / 360p / ⚡️ Лучшее\n"
-            "🎵 Аудио (mp3) — достанет звук из видео\n\n"
-            "Если ничего не выбрать — можно кинуть ссылку ещё раз: "
-            "по умолчанию жми ⚡️ Лучшее.",
+            "Привет! Пришли ссылку на видео из TikTok, Instagram или YouTube.\n"
+            "Я покажу, какие качества реально доступны, и скачаю выбранное — "
+            "видео без водяного знака или аудио в mp3.",
         )
         return
-
     if text.startswith("/help"):
         await send_message(
             chat_id,
-            "Как пользоваться:\n"
-            "1. Пришли ссылку на видео.\n"
-            "2. Выбери качество или «Аудио (mp3)» кнопками под сообщением.\n\n"
-            "Под отправленным файлом тоже есть кнопки — можно перекачать "
-            "в другом качестве или достать аудио без повторной ссылки.",
+            "1. Кинь ссылку на видео.\n"
+            "2. Выбери качество — список честный, из реальных форматов видео.\n"
+            "3. «Аудио (mp3)» достаёт звук из видео (нужен ffmpeg).\n\n"
+            "Кнопки исчезают после выбора — случайно скачать дважды не выйдет.",
         )
         return
 
@@ -354,58 +527,15 @@ async def handle_message(msg: dict) -> None:
     if not url:
         await send_message(chat_id, "Пришли, пожалуйста, ссылку на видео 🙂")
         return
-
     if not any(d in url.lower() for d in ("tiktok.com", "instagram.com", "youtu")):
         await send_message(
             chat_id,
-            "Поддерживаю только TikTok, Instagram и YouTube. "
-            "Пришли ссылку на видео оттуда.",
+            "Поддерживаю только TikTok, Instagram и YouTube. Пришли ссылку оттуда.",
         )
         return
 
-    stored_url[chat_id] = url
-    await send_message(
-        chat_id,
-        f"🔗 Видео с {platform(url)} принято. Что скачиваем?",
-        reply_markup=quality_keyboard(url),
-    )
-
-
-async def handle_callback(cb: dict) -> None:
-    data = cb.get("data", "")
-    chat_id = cb["message"]["chat"]["id"]
-    msg_id = cb["message"]["message_id"]
-    await tg("answerCallbackQuery", {"callback_query_id": cb["id"]})
-
-    # Убираем кнопки из сообщения с выбором — выбор зафиксирован
-    try:
-        await tg("editMessageReplyMarkup", {
-            "chat_id": chat_id, "message_id": msg_id, "reply_markup": None})
-    except Exception:
-        pass
-
-    parts = data.split("|", 2)
-    if parts[0] == "q" and len(parts) == 3:
-        _, quality_id, url = parts
-        await process_download(chat_id, url, quality_id, audio=False)
-    elif parts[0] == "audio" and len(parts) == 2:
-        await process_download(chat_id, parts[1], None, audio=True)
-    elif parts[0] == "menu":
-        url = parts[1] if len(parts) > 1 else stored_url.get(chat_id, "")
-        if url:
-            await send_message(chat_id, "Выбери формат:", reply_markup=quality_keyboard(url))
-        else:
-            await send_message(chat_id, "Сначала пришли ссылку на видео 🙂")
-
-
-# ---------- Поллер ----------
-
-
-async def handle_update(update: dict) -> None:
-    if "message" in update:
-        await handle_message(update["message"])
-    elif "callback_query" in update:
-        await handle_callback(update["callback_query"])
+    await send_chat_action(chat_id, "typing")
+    asyncio.create_task(show_menu(chat_id, url))
 
 
 async def poller() -> None:
@@ -425,38 +555,31 @@ async def poller() -> None:
                 continue
             for update in data.get("result", []):
                 offset = max(offset, update["update_id"] + 1)
-                # Каждое событие — в отдельной задаче: бот не блокируется
-                asyncio.create_task(handle_update(update))
+                if "callback_query" in update:
+                    await handle_callback(update["callback_query"])
+                elif "message" in update:
+                    asyncio.create_task(handle_update(update))
         except Exception as e:
             log.exception(f"Ошибка в поллере: {e}")
             await asyncio.sleep(3)
 
 
-# ---------- Уборка временных файлов ----------
+# ---------- Уборка старых задач ----------
 
 
 async def cleanup_loop() -> None:
     while True:
-        try:
-            now = time.time()
-            for d in os.listdir(TMP_ROOT):
-                p = os.path.join(TMP_ROOT, d)
-                if os.path.isdir(p) and now - os.path.getmtime(p) > 2 * 3600:
-                    for f in os.listdir(p):
-                        try:
-                            os.remove(os.path.join(p, f))
-                        except OSError:
-                            pass
-                    try:
-                        os.rmdir(p)
-                    except OSError:
-                        pass
-        except Exception as e:
-            log.warning(f"cleanup: {e}")
         await asyncio.sleep(3600)
+        now = time.time()
+        stale = [tid for tid, t in TASKS.items() if now - t["ts"] > 7200]
+        for tid in stale:
+            TASKS.pop(tid, None)
+            for key in [k for k in PROCESSED if k.startswith(tid + "|")]:
+                PROCESSED.discard(key)
+        log.info(f"Чистка: убрано {len(stale)} устаревших задач")
 
 
-# ---------- Веб-сервер ----------
+# ---------- Веб-сервер (для платформ, требующих порт) ----------
 
 
 async def health(request):
@@ -478,12 +601,11 @@ async def main() -> None:
     username = me["result"]["username"]
     log.info(f"Бот @{username} запущен")
 
+    await tg("deleteWebhook", {"drop_pending_updates": False})
     await tg("setMyCommands", {"commands": [
         {"command": "start", "description": "Начать работу"},
         {"command": "help", "description": "Как пользоваться"},
     ]})
-
-    await tg("deleteWebhook", {"drop_pending_updates": False})
 
     port = int(os.getenv("SERVER_PORT") or os.getenv("WEB_PORT") or "8080")
     app = web.Application()
@@ -494,10 +616,8 @@ async def main() -> None:
     await site.start()
     log.info(f"Веб-сервер слушает порт {port}")
 
-    asyncio.create_task(cleanup_loop())
-
     try:
-        await poller()
+        await asyncio.gather(poller(), cleanup_loop())
     finally:
         await runner.cleanup()
         await session.close()
