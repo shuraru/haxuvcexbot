@@ -1,17 +1,14 @@
 [Unit]
-Description=TikTok Download Bot
+Description=TikTok dl-bot
 After=network.target
 
 [Service]
-# Работа от непривилегированного пользователя (создай: adduser --system videobot)
-User=videobot
 WorkingDirectory=/opt/videobot
 ExecStart=/usr/bin/python3 /opt/videobot/video_bot.py
 Restart=always
 RestartSec=5
-Environment=PYTHONUNBUFFERED=1
-# Если хочешь держать конфиг в systemd, а не в .env:
-# EnvironmentFile=/opt/videobot/.env
+User=videobot
+EnvironmentFile=-/opt/videobot/.env
 
 [Install]
 WantedBy=multi-user.target

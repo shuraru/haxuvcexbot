@@ -1,957 +1,964 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TikTok Downloader Bot — Telegram-бот для скачивания видео и аудио из TikTok.
-
-Стек: aiohttp + yt-dlp (+ ffmpeg для MP3 и обложек).
+dl-bot — Telegram-бот для скачивания видео с TikTok (только TikTok).
+Серверная сборка: systemd / Docker, вебхук или long polling.
 
 Возможности:
-- выбор качества из реально доступных у видео (меню строится по форматам)
-- аудио MP3 128/192/320 (без ffmpeg бот качает исходный аудиопоток как есть)
-- вырезка фрагмента: ссылка + интервал вида 1:20-2:05
-- живой прогресс скачивания в сообщении
-- обложка-превью у видео (если установлен ffmpeg)
-- до 5 ссылок одним сообщением
-- статистика /stats (SQLite)
-- лимит скачиваний на пользователя (DOWNLOADS_PER_HOUR)
-- прямые ссылки на файлы на 24 часа (PUBLIC_URL)
-- вебхук (WEBHOOK_URL) или long polling (по умолчанию)
-- чистка кэша по квоте диска (MAX_CACHE_MB)
-
-Запуск: python video_bot.py  — конфиг читается из .env рядом со скриптом.
+  - выбор качества из реальных форматов видео (кнопки строятся по факту)
+  - аудио mp3 (128/192/320) через ffmpeg, без ffmpeg — m4a копированием потока
+  - вырезка фрагментов:  ссылка 1:20-2:05
+  - плейлисты по номеру: ссылка #3  или  #3-5
+  - до 5 ссылок одним сообщением
+  - живой прогресс скачивания в сообщении
+  - обложка-превью у видео и аудио
+  - статистика /stats (SQLite)
+  - лимит скачиваний на пользователя в час, квота диска на кэш
+  - прямые ссылки на файлы на 24 часа (PUBLIC_URL)
 """
 
 import asyncio
-import hashlib
-import html
 import json
 import logging
 import os
-import random
 import re
+import secrets
 import shutil
 import sqlite3
 import sys
-import tempfile
-import threading
 import time
-from collections import deque
-from urllib.parse import quote
+from pathlib import Path
 
 import aiohttp
 from aiohttp import web
 
-# ---------- Конфиг ----------
+# ----------------------------------------------------------------------------
+# Конфигурация: переменные окружения + .env рядом с кодом (если есть)
+# ----------------------------------------------------------------------------
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-
-def load_env() -> None:
-    for name in (".env", "env.txt", ".env.txt"):
-        path = os.path.join(BASE_DIR, name)
-        if os.path.isfile(path):
-            with open(path, "r", encoding="utf-8-sig") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#") or "=" not in line:
-                        continue
-                    k, v = line.split("=", 1)
-                    os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
-            return
+BASE_DIR = Path(__file__).resolve().parent
 
 
-load_env()
+def load_dotenv(path: Path) -> None:
+    """Простой парсер .env — без внешних зависимостей."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
 
-TOKEN = os.getenv("MAIN_BOT_TOKEN", "").strip()
-COOKIES_FILE = os.getenv("COOKIES_FILE", "").strip()
-PUBLIC_URL = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
-WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
-MAX_CACHE_MB = int(os.getenv("MAX_CACHE_MB", "1000"))
-DOWNLOADS_PER_HOUR = int(os.getenv("DOWNLOADS_PER_HOUR", "30"))
 
-MAX_VIDEO_MB = 50        # комфортный лимит Telegram
-MAX_AUDIO_MB = 30
-DOWNLOAD_TIMEOUT = 600   # 10 минут на скачивание
-INFO_TIMEOUT = 90
-MAX_BATCH = 5
+load_dotenv(BASE_DIR / ".env")
+
+TOKEN = os.environ.get("MAIN_BOT_TOKEN", "").strip()
+if not TOKEN:
+    sys.exit("MAIN_BOT_TOKEN не задан. Укажи его в .env рядом с video_bot.py")
+
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip() or None
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip() or None
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip().rstrip("/") or None
+PORT = int(os.environ.get("PORT", "8080"))
+LISTEN_HOST = os.environ.get("LISTEN_HOST", "0.0.0.0")
+
+COOKIES_FILE = os.environ.get("COOKIES_FILE", "").strip() or None
+MAX_CACHE_MB = int(os.environ.get("MAX_CACHE_MB", "1000"))
+DOWNLOADS_PER_HOUR = int(os.environ.get("DOWNLOADS_PER_HOUR", "10"))
+MAX_LINKS_PER_MESSAGE = int(os.environ.get("MAX_LINKS_PER_MESSAGE", "5"))
+
+TMP_DIR = Path(os.environ.get("TMP_DIR", "/tmp/dlbot"))
+LINKS_DIR = TMP_DIR / "links"
+DB_PATH = Path(os.environ.get("DB_PATH", str(BASE_DIR / "bot.db")))
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
 )
-log = logging.getLogger("tiktok-bot")
-
-if not TOKEN:
-    print("Ошибка: задайте MAIN_BOT_TOKEN в файле .env рядом с video_bot.py")
-    sys.exit(1)
+log = logging.getLogger("dl-bot")
 
 API = f"https://api.telegram.org/bot{TOKEN}"
 
-if not WEBHOOK_SECRET:
-    WEBHOOK_SECRET = hashlib.sha256(f"{TOKEN}:videobot".encode()).hexdigest()[:24]
+# ----------------------------------------------------------------------------
+# Ограничения Telegram
+# ----------------------------------------------------------------------------
 
-FFMPEG = shutil.which("ffmpeg")
+VIDEO_LIMIT_HD = 100 * 1024 * 1024      # 1080p и выше
+VIDEO_LIMIT_SD = 50 * 1024 * 1024       # всё ниже 1080p
+AUDIO_LIMIT = 30 * 1024 * 1024
+THUMB_LIMIT = 200 * 1024
 
-# ---------- База (статистика + ссылки) ----------
+JOBS_TTL = 3 * 3600                     # жизнь задачи (и её кнопок), сек
+LINK_TTL = 24 * 3600                    # жизнь прямых ссылок, сек
 
-DB_PATH = os.path.join(BASE_DIR, "stats.db")
-_db = sqlite3.connect(DB_PATH, check_same_thread=False)
-_db_lock = threading.Lock()
-_db.executescript(
-    """
-    CREATE TABLE IF NOT EXISTS stats (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts INTEGER,
-        chat_id INTEGER,
-        kind TEXT,
-        quality TEXT,
-        size_mb REAL
-    );
-    CREATE TABLE IF NOT EXISTS links (
-        token TEXT PRIMARY KEY,
-        path TEXT,
-        name TEXT,
-        created INTEGER
-    );
-    """
+# ----------------------------------------------------------------------------
+# Фильтр платформы: только TikTok
+# ----------------------------------------------------------------------------
+
+TIKTOK_HOSTS = {"tiktok.com"}
+
+URL_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?"
+    r"(?:vm\.|vt\.)?tiktok\.com/\S+",
+    re.IGNORECASE,
 )
 
 
-def db_exec(sql: str, args: tuple = ()) -> None:
-    with _db_lock:
-        _db.execute(sql, args)
-        _db.commit()
+SUBDOMAIN_PREFIXES = ("www.", "vm.", "vt.", "m.")
 
 
-def db_query(sql: str, args: tuple = ()):
-    with _db_lock:
-        return _db.execute(sql, args).fetchall()
-
-
-# ---------- Telegram API ----------
-
-session: aiohttp.ClientSession | None = None
-
-
-async def tg(method: str, payload: dict | None = None, timeout: int = 60) -> dict:
+def normalize_url(raw: str):
+    url = raw.strip().strip(").,;")
+    if not re.match(r"^https?://", url, re.IGNORECASE):
+        url = "https://" + url
     try:
-        async with session.post(
-            f"{API}/{method}",
-            json=payload or {},
-            timeout=aiohttp.ClientTimeout(total=timeout),
-        ) as r:
-            return await r.json(content_type=None)
-    except asyncio.TimeoutError:
-        return {"ok": False, "description": "Таймаут соединения с Telegram"}
-    except Exception as e:
-        return {"ok": False, "description": f"Ошибка сети: {e}"}
+        host = url.split("/", 3)[2].lower()
+    except IndexError:
+        return None
+    changed = True
+    while changed:
+        changed = False
+        for p in SUBDOMAIN_PREFIXES:
+            if host.startswith(p):
+                host = host[len(p):]
+                changed = True
+    if host not in TIKTOK_HOSTS:
+        return None
+    return url
 
 
-async def send_message(chat_id: int, text: str, reply_to: int | None = None,
-                       keyboard: list | None = None) -> dict:
-    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
-    if reply_to:
-        payload["reply_to_message_id"] = reply_to
-    if keyboard is not None:
-        payload["reply_markup"] = {"inline_keyboard": keyboard}
-    return await tg("sendMessage", payload)
+def extract_tiktok_urls(text: str) -> list:
+    urls, seen = [], set()
+    for raw in URL_RE.findall(text or ""):
+        url = normalize_url(raw)
+        if url and url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
 
 
-async def edit_text(chat_id: int, message_id: int, text: str,
-                    keyboard: list | None = None) -> dict:
-    payload = {
-        "chat_id": chat_id,
-        "message_id": message_id,
-        "text": text,
-        "parse_mode": "HTML",
-    }
-    if keyboard is not None:
-        payload["reply_markup"] = {"inline_keyboard": keyboard}
-    return await tg("editMessageText", payload)
+# ----------------------------------------------------------------------------
+# Разбор фрагментов и плейлистов
+# ----------------------------------------------------------------------------
 
-
-async def delete_msg(chat_id: int, message_id: int) -> None:
-    await tg("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
-
-
-async def send_chat_action(chat_id: int, action: str) -> None:
-    await tg("sendChatAction", {"chat_id": chat_id, "action": action})
-
-
-async def answer_callback(cq_id: str, text: str | None = None, alert: bool = False) -> None:
-    payload = {"callback_query_id": cq_id}
-    if text:
-        payload["text"] = text
-        payload["show_alert"] = alert
-    await tg("answerCallbackQuery", payload)
-
-
-# ---------- Временные папки ----------
-
-TMP_DIR = tempfile.mkdtemp(prefix="tiktokbot_")
-FILES_DIR = os.path.join(TMP_DIR, "files")
-os.makedirs(FILES_DIR, exist_ok=True)
-
-
-def make_workdir() -> str:
-    d = tempfile.mkdtemp(prefix="dl_", dir=TMP_DIR)
-    return d
-
-
-# ---------- Парсинг ----------
-
-URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
-TIKTOK_RE = re.compile(r"^https?://(?:[\w-]+\.)*tiktok\.com/", re.I)
 FRAGMENT_RE = re.compile(
-    r"(\d{1,2}:\d{2}(?::\d{2})?)\s*[-\u2013\u2014]\s*(\d{1,2}:\d{2}(?::\d{2})?)")
+    r"\b(\d{1,2}:\d{2}(?::\d{2})?)\s*[-\u2014\u2013]\s*(\d{1,2}:\d{2}(?::\d{2})?)\b"
+)
+PLAYLIST_RE = re.compile(r"#(\d{1,3}(?:-\d{1,3})?)\b")
 
 
-def extract_urls(text: str) -> list[str]:
-    return URL_RE.findall(text or "")
+def ts_to_seconds(ts: str) -> int:
+    parts = [int(p) for p in ts.split(":")]
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    return parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
-def is_tiktok(url: str) -> bool:
-    return bool(TIKTOK_RE.match(url))
-
-
-def parse_fragment(text: str) -> tuple[str, str] | None:
+def parse_fragment(text: str):
     m = FRAGMENT_RE.search(text)
     if not m:
         return None
-    start, end = m.group(1), m.group(2)
-    if time_to_sec(start) is None or time_to_sec(end) is None:
+    a, b = ts_to_seconds(m.group(1)), ts_to_seconds(m.group(2))
+    if a >= b:
         return None
-    if time_to_sec(end) <= time_to_sec(start):
-        return None
-    return (start, end)
+    return a, b
 
 
-def time_to_sec(s: str) -> int | None:
-    parts = s.split(":")
-    if len(parts) == 2:
-        try:
-            m, sec = int(parts[0]), int(parts[1])
-            return m * 60 + sec
-        except ValueError:
-            return None
-    if len(parts) == 3:
-        try:
-            h, m, sec = int(parts[0]), int(parts[1]), int(parts[2])
-            return h * 3600 + m * 60 + sec
-        except ValueError:
-            return None
-    return None
+def fmt_ts(sec: int) -> str:
+    return f"{sec // 3600:02d}:{(sec % 3600) // 60:02d}:{sec % 60:02d}"
 
 
-# ---------- yt-dlp ----------
+def parse_playlist(text: str):
+    m = PLAYLIST_RE.search(text)
+    return m.group(1) if m else None
 
-def _common_args() -> list[str]:
-    args = ["--no-warnings", "--no-playlist"]
-    if COOKIES_FILE and os.path.isfile(COOKIES_FILE):
+# ----------------------------------------------------------------------------
+# База данных: статистика
+# ----------------------------------------------------------------------------
+
+DB = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+DB.execute(
+    "CREATE TABLE IF NOT EXISTS downloads ("
+    " user_id INTEGER, chat_id INTEGER, platform TEXT, kind TEXT,"
+    " quality TEXT, bytes INTEGER, ts REAL)"
+)
+DB.execute(
+    "CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, first_seen REAL)"
+)
+DB.commit()
+
+
+def record_download(user_id, chat_id, kind, quality, nbytes):
+    DB.execute(
+        "INSERT INTO downloads VALUES (?,?,?,?,?,?,?)",
+        (user_id, chat_id, "tiktok", kind, quality, nbytes, time.time()),
+    )
+    DB.commit()
+
+
+def user_hour_count(user_id: int) -> int:
+    row = DB.execute(
+        "SELECT COUNT(*) FROM downloads WHERE user_id=? AND ts>?",
+        (user_id, time.time() - 3600),
+    ).fetchone()
+    return row[0] if row else 0
+
+
+def stats_text() -> str:
+    total = DB.execute("SELECT COUNT(*), COALESCE(SUM(bytes),0) FROM downloads").fetchone()
+    users = DB.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    rows = DB.execute(
+        "SELECT kind, COUNT(*) FROM downloads GROUP BY kind ORDER BY COUNT(*) DESC"
+    ).fetchall()
+    lines = [
+        "\U0001F4CA Статистика бота",
+        f"Всего скачано: {total[0]} ({total[1] / 1024 / 1024:.1f} МБ)",
+        f"Пользователей: {users}",
+    ]
+    for kind, cnt in rows:
+        lines.append(f"\u2022 {kind}: {cnt}")
+    return "\n".join(lines)
+
+# ----------------------------------------------------------------------------
+# Внешние процессы: yt-dlp
+# ----------------------------------------------------------------------------
+
+
+def base_ytdlp_args() -> list:
+    args = ["yt-dlp", "--no-warnings"]
+    if COOKIES_FILE:
         args += ["--cookies", COOKIES_FILE]
     return args
 
 
-async def run_ytdlp(args: list[str], timeout: int = DOWNLOAD_TIMEOUT,
-                    on_progress=None) -> tuple[int | None, str, str]:
-    """Запускает yt-dlp. Возвращает (код выхода, stdout, stderr) или (None, '', 'timeout')."""
-    cmd = ["yt-dlp"] + _common_args() + args
-    log.info(f"Запуск: {' '.join(cmd)}")
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    out_buf, err_buf = bytearray(), bytearray()
-
-    async def pump(stream, buf: bytearray) -> None:
-        while True:
-            chunk = await stream.readline()
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if on_progress:
-                line = chunk.decode(errors="ignore").strip()
-                if line.startswith("PROG "):
-                    on_progress(line[5:].strip())
-
+async def run_ytdlp(args: list, timeout: float):
     try:
-        await asyncio.wait_for(proc.wait(), timeout=timeout)
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        raise RuntimeError("yt-dlp не найден в системе — установи его: pip install yt-dlp")
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         proc.kill()
-        await proc.wait()
-        return None, "", "Истек таймаут скачивания"
+        raise RuntimeError("yt-dlp не ответил за отведённое время, попробуй ещё раз")
+    return (proc.returncode or 0,
+            out.decode("utf-8", "replace"),
+            err.decode("utf-8", "replace"))
 
+
+async def fetch_info(url: str) -> dict:
+    args = base_ytdlp_args() + [
+        "--no-playlist", "--dump-single-json", "--skip-download", url,
+    ]
+    code, out, err = await run_ytdlp(args, timeout=90)
+    if code != 0 or not out.strip():
+        raise RuntimeError(short_err(err))
     try:
-        await asyncio.wait_for(asyncio.gather(
-            pump(proc.stdout, out_buf), pump(proc.stderr, err_buf)), timeout=30)
-    except asyncio.TimeoutError:
-        pass
-
-    return (proc.returncode,
-            out_buf.decode(errors="ignore"),
-            err_buf.decode(errors="ignore"))
-
-
-async def fetch_info(url: str) -> tuple[dict | None, str]:
-    rc, out, err = await run_ytdlp(
-        ["--dump-single-json"] + [url], timeout=INFO_TIMEOUT)
-    if rc != 0:
-        return None, short_reason(err)
-    try:
-        return json.loads(out), ""
+        return json.loads(out)
     except json.JSONDecodeError:
-        return None, "не удалось разобрать ответ yt-dlp"
+        raise RuntimeError("Не смог разобрать ответ yt-dlp, попробуй ещё раз")
 
 
-def short_reason(err: str) -> str:
-    lines = [l.strip() for l in err.splitlines() if l.strip()]
-    for line in reversed(lines):
-        if line.startswith(("ERROR", "WARNING", "yt-dlp")) or ":" in line:
-            return line[-300:]
-    return "неизвестная ошибка yt-dlp"
+def short_err(stderr: str) -> str:
+    lines = [l for l in stderr.strip().splitlines() if l.strip()]
+    if not lines:
+        return "yt-dlp вернул пустую ошибку"
+    last = lines[-1]
+    for marker in ("ERROR:", "Sign in to confirm", "not available", "private video"):
+        if marker.lower() in last.lower():
+            return last.strip()
+    return last.strip()[:300]
+
+# ----------------------------------------------------------------------------
+# Задачи скачивания (в памяти) и защита от двойных нажатий
+# ----------------------------------------------------------------------------
+
+jobs: dict = {}
+processed_callbacks: set = set()
 
 
-def heights_of(info: dict) -> list[int]:
-    hs = set()
+def new_job(url: str, meta: dict) -> str:
+    job_id = secrets.token_hex(4)
+    jobs[job_id] = {
+        "url": url,
+        "title": meta.get("title") or "video",
+        "heights": meta["heights"],
+        "fragment": meta.get("fragment"),
+        "playlist": meta.get("playlist"),
+        "created": time.time(),
+    }
+    return job_id
+
+
+def cleanup_jobs():
+    now = time.time()
+    stale = [jid for jid, j in jobs.items() if now - j["created"] > JOBS_TTL]
+    for jid in stale:
+        jobs.pop(jid, None)
+    if len(processed_callbacks) > 5000:
+        processed_callbacks.clear()
+
+# ----------------------------------------------------------------------------
+# Telegram API
+# ----------------------------------------------------------------------------
+
+session = None  # aiohttp.ClientSession
+
+
+async def tg(method: str, payload: dict, timeout: float = 35) -> dict:
+    async with session.post(
+        f"{API}/{method}", json=payload,
+        timeout=aiohttp.ClientTimeout(total=timeout),
+    ) as resp:
+        data = await resp.json(content_type=None)
+    if not data.get("ok"):
+        desc = data.get("description", "?")
+        if "message is not modified" not in desc:
+            log.warning("Telegram %s: %s", method, desc)
+    return data
+
+
+async def send(chat_id, text, keyboard=None):
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if keyboard is not None:
+        payload["reply_markup"] = keyboard
+    return await tg("sendMessage", payload)
+
+
+async def answer_cb(cb_id, text=None, alert=False):
+    payload = {"callback_query_id": cb_id}
+    if text:
+        payload["text"] = text
+        payload["show_alert"] = alert
+    await tg("answerCallbackQuery", payload, timeout=15)
+
+# ----------------------------------------------------------------------------
+# Форматы и меню качества
+# ----------------------------------------------------------------------------
+
+
+def collect_heights(info: dict) -> list:
+    heights = set()
     for f in info.get("formats") or []:
         h = f.get("height")
-        if h:
-            hs.add(int(h))
-    return sorted(hs)
+        if h and f.get("vcodec") not in (None, "none"):
+            heights.add(int(h))
+    return sorted(heights, reverse=True)
 
 
-def format_for(height: int | None) -> str:
-    if height is None:
-        return "b/bv*+ba/b"
-    return f"b[height<={height}]/bv*[height<={height}]+ba/b"
-
-
-def label_for(choice: str) -> str:
-    if choice == "best":
-        return "Лучшее качество"
-    if choice.startswith("h"):
-        return f"{choice[1:]}p"
-    if choice.startswith("a"):
-        return f"MP3 {choice[1:]} кбит/с"
-    return choice
-
-
-# ---------- Качество и меню ----------
-
-AUDIO_CHOICES = ["a320", "a192", "a128"]
-MAX_HEIGHT_BUTTONS = 5
-
-
-def build_menu(info: dict) -> list[list[dict]]:
-    heights = [h for h in heights_of(info) if h <= 2160][-MAX_HEIGHT_BUTTONS:]
+def build_menu(info: dict, job_id: str, has_ffmpeg: bool) -> dict:
+    heights = collect_heights(info)
     rows = []
-    row = []
-    for h in reversed(heights):
-        row.append({"text": f"🎬 {h}p", "callback_data": f"q|__TOKEN__|h{h}"})
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([{"text": "⚡️ Лучшее", "callback_data": "q|__TOKEN__|best"}])
-    audio_row = []
-    for a in AUDIO_CHOICES:
-        audio_row.append({
-            "text": f"🎵 {a[1:]} кбит/с",
-            "callback_data": f"q|__TOKEN__|{a}"})
-    rows.append(audio_row)
-    return rows
-
-
-def fix_menu_tokens(rows: list[list[dict]], token: str) -> list[list[dict]]:
-    out = []
-    for row in rows:
-        out.append([{**b, "callback_data": b["callback_data"].replace("__TOKEN__", token)}
-                    for b in row])
-    return out
-
-
-def validate_choice(choice: str, heights: list[int]) -> str | None:
-    """Возвращает None, если выбор корректен; иначе текст ошибки."""
-    if choice == "best":
-        return None
-    if choice in AUDIO_CHOICES:
-        return None
-    if choice.startswith("h") and choice[1:].isdigit():
-        h = int(choice[1:])
-        if h in heights:
-            return None
-        if heights:
-            avail = ", ".join(f"{x}p" for x in sorted(heights, reverse=True))
-            return f"Качество {h}p недоступно у этого видео. Доступно: {avail}"
-        return "У этого видео не нашлось форматов с известным качеством — жми «Лучшее»"
-    return "Неизвестный вариант — выбери из списка"
-
-
-# ---------- Прогресс ----------
-
-class ProgressReporter:
-    def __init__(self, chat_id: int, message_id: int, label: str):
-        self.chat_id = chat_id
-        self.message_id = message_id
-        self.label = label
-        self.last_edit = 0.0
-        self.last_text = ""
-
-    def __call__(self, progress_line: str) -> None:
-        now = time.monotonic()
-        if now - self.last_edit < 3:
-            return
-        self.last_edit = now
-        text = f"⏬ Скачиваю ({self.label}): {progress_line}"
-        if text == self.last_text:
-            return
-        self.last_text = text
-        asyncio.ensure_future(self._edit(text))
-
-    async def _edit(self, text: str) -> None:
-        await edit_text(self.chat_id, self.message_id, html.escape(text))
-
-
-# ---------- Скачивание ----------
-
-PENDING: dict[str, dict] = {}   # token -> контекст меню
-PROCESSED: deque = deque(maxlen=2000)
-RATE: dict[int, deque] = {}
-ACTIVE_PER_CHAT: dict[int, int] = {}
-
-
-def rate_ok(chat_id: int) -> bool:
-    now = time.monotonic()
-    q = RATE.setdefault(chat_id, deque())
-    while q and now - q[0] > 3600:
-        q.popleft()
-    return len(q) < DOWNLOADS_PER_HOUR
-
-
-def rate_add(chat_id: int) -> None:
-    RATE.setdefault(chat_id, deque()).append(time.monotonic())
-
-
-def mark_processed(token: str, choice: str) -> bool:
-    key = f"{token}|{choice}"
-    if key in PROCESSED:
-        return False
-    PROCESSED.append(key)
-    return True
-
-
-def pick_file(workdir: str) -> str | None:
-    files = [os.path.join(workdir, f) for f in os.listdir(workdir)]
-    if not files:
-        return None
-    return max(files, key=os.path.getsize)
-
-
-def pick_thumbnail(workdir: str) -> str | None:
-    for f in sorted(os.listdir(workdir)):
-        if f.endswith((".jpg", ".jpeg", ".webp")):
-            p = os.path.join(workdir, f)
-            if os.path.getsize(p) < 200_000:
-                return p
-    return None
-
-
-async def to_jpg(src: str) -> str | None:
-    if not FFMPEG:
-        return None
-    dst = os.path.splitext(src)[0] + "_t.jpg"
-    proc = await asyncio.create_subprocess_exec(
-        FFMPEG, "-y", "-i", src, "-vf", "scale=320:-2", dst,
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-    await proc.wait()
-    return dst if proc.returncode == 0 and os.path.isfile(dst) else None
-
-
-async def send_media(chat_id: int, path: str, kind: str, title: str,
-                     reply_to: int | None, thumbnail: str | None) -> dict:
-    method = "sendVideo" if kind == "video" else "sendAudio"
-    form = aiohttp.FormData()
-    form.add_field("chat_id", str(chat_id))
-    if reply_to:
-        form.add_field("reply_to_message_id", str(reply_to))
-    if kind == "video":
-        form.add_field("supports_streaming", "true")
-        if thumbnail:
-            with open(thumbnail, "rb") as tf:
-                form.add_field("thumbnail", tf, filename="thumb.jpg",
-                               content_type="image/jpeg")
-            with open(path, "rb") as f:
-                form.add_field("video", f, filename=os.path.basename(path),
-                               content_type="video/mp4")
-        else:
-            with open(path, "rb") as f:
-                form.add_field("video", f, filename=os.path.basename(path),
-                               content_type="video/mp4")
+    for h in heights[:5]:
+        rows.append([{"text": f"\U0001F3AC {h}p", "callback_data": f"dl:{job_id}:h{h}"}])
+    rows.append([{"text": "\u2B50 Лучшее качество", "callback_data": f"dl:{job_id}:best"}])
+    if has_ffmpeg:
+        rows.append([
+            {"text": "\U0001F3B5 MP3 320", "callback_data": f"dl:{job_id}:a320"},
+            {"text": "MP3 192", "callback_data": f"dl:{job_id}:a192"},
+            {"text": "MP3 128", "callback_data": f"dl:{job_id}:a128"},
+        ])
     else:
-        form.add_field("title", title[:60] or "TikTok audio")
-        with open(path, "rb") as f:
-            form.add_field("audio", f, filename=os.path.basename(path),
-                           content_type="audio/mpeg")
+        rows.append([{"text": "\U0001F3B5 Аудио (m4a)", "callback_data": f"dl:{job_id}:aorig"}])
+    return {"inline_keyboard": rows}
+
+# ----------------------------------------------------------------------------
+# Построение команды yt-dlp для скачивания
+# ----------------------------------------------------------------------------
+
+
+def build_download_cmd(job: dict, choice: str, outdir: Path):
+    """Возвращает (список аргументов, kind, описание качества).
+
+    URL всегда идёт последним аргументом после "--" — и проверяется
+    на непустоту ДО запуска (защита от ошибки "at least one URL").
+    """
+    if not job.get("url"):
+        raise ValueError("empty url")
+
+    args = base_ytdlp_args() + [
+        "--no-playlist",
+        "--newline",
+        "--windows-filenames",
+        "--no-mtime",
+        "-P", str(outdir),
+    ]
+    if job.get("playlist"):
+        args += ["--playlist-items", job["playlist"]]
+    if job.get("fragment"):
+        a, b = job["fragment"]
+        args += [
+            "--download-sections", f"*{fmt_ts(a)}-{fmt_ts(b)}",
+            "--force-keyframes-at-cuts",
+        ]
+
+    if choice.startswith("h") and choice[1:].isdigit():
+        height = int(choice[1:])
+        args += [
+            "-f", f"bv*[height<={height}]+ba/b[height<={height}]/b",
+            "--merge-output-format", "mp4",
+            "-o", "%(title).80s.%(ext)s",
+        ]
+        kind, quality = "video", f"{height}p"
+    elif choice == "best":
+        args += [
+            "-f", "bv*+ba/b",
+            "--merge-output-format", "mp4",
+            "-o", "%(title).80s.%(ext)s",
+        ]
+        kind, quality = "video", "best"
+    elif choice in ("a320", "a192", "a128"):
+        bitrate = choice[1:]
+        args += [
+            "-f", "bestaudio/best",
+            "-x", "--audio-format", "mp3", "--audio-quality", f"{bitrate}K",
+            "-o", "%(title).80s.%(ext)s",
+        ]
+        kind, quality = "audio", f"mp3 {bitrate}"
+    elif choice == "aorig":
+        args += [
+            "-f", "bestaudio[ext=m4a]/bestaudio/best",
+            "-o", "%(title).80s.%(ext)s",
+        ]
+        kind, quality = "audio", "m4a"
+    else:
+        raise ValueError(choice)
+
+    args += ["--", job["url"]]
+    return args, kind, quality
+
+
+def limit_for(kind: str, quality: str) -> int:
+    if kind == "audio":
+        return AUDIO_LIMIT
     try:
-        async with session.post(
-            f"{API}/{method}", data=form,
-            timeout=aiohttp.ClientTimeout(total=300)) as r:
-            return await r.json(content_type=None)
-    except Exception as e:
-        return {"ok": False, "description": f"Ошибка сети: {e}"}
+        return VIDEO_LIMIT_HD if int(quality[:-1]) >= 1080 else VIDEO_LIMIT_SD
+    except ValueError:
+        return VIDEO_LIMIT_SD
+
+# ----------------------------------------------------------------------------
+# Прогресс скачивания
+# ----------------------------------------------------------------------------
+
+PROG_RE = re.compile(r"PROG:\s*([\d.]+)%\|(.+)")
 
 
-async def send_document(chat_id: int, path: str, reply_to: int | None) -> dict:
+async def pump_progress(proc, chat_id, msg_id, label):
+    last_edit = 0.0
+    last_text = ""
+    async for raw in proc.stdout:
+        line = raw.decode("utf-8", "replace").strip()
+        m = PROG_RE.search(line)
+        if not m:
+            continue
+        now = time.time()
+        pct = float(m.group(1))
+        speed = m.group(2).strip()
+        text = f"\u23EC {label}: {pct:.0f}% \u00B7 {speed}"
+        if now - last_edit >= 3.0 and text != last_text:
+            last_edit, last_text = now, text
+            await tg("editMessageText", {
+                "chat_id": chat_id, "message_id": msg_id, "text": text,
+            })
+
+# ----------------------------------------------------------------------------
+# Файлы, ссылки, кэш
+# ----------------------------------------------------------------------------
+
+HAS_FFMPEG = shutil.which("ffmpeg") is not None
+link_index: dict = {}
+
+
+def find_output(d: Path):
+    """(основной файл, обложка)"""
+    files = [p for p in d.iterdir() if p.is_file()]
+    thumb_exts = (".jpg", ".jpeg", ".png", ".webp")
+    media = [p for p in files if p.suffix.lower() not in thumb_exts]
+    thumbs = [p for p in files if p.suffix.lower() in thumb_exts]
+    media.sort(key=lambda p: p.stat().st_size, reverse=True)
+    thumbs.sort(key=lambda p: p.stat().st_size, reverse=True)
+    return (media[0] if media else None), (thumbs[0] if thumbs else None)
+
+
+def human(nbytes: int) -> str:
+    return f"{nbytes / 1024 / 1024:.1f} МБ"
+
+
+async def send_file(chat_id, path: Path, kind: str, thumb, caption: str) -> bool:
+    """Отправка файла через multipart. Возвращает True при успехе."""
+    if kind == "video":
+        method, field = "sendVideo", "video"
+    else:
+        method, field = "sendAudio", "audio"
     form = aiohttp.FormData()
     form.add_field("chat_id", str(chat_id))
-    if reply_to:
-        form.add_field("reply_to_message_id", str(reply_to))
-    with open(path, "rb") as f:
-        form.add_field("document", f, filename=os.path.basename(path))
+    form.add_field("caption", caption[:1024])
+    form.add_field("parse_mode", "HTML")
+    if thumb and thumb.stat().st_size <= THUMB_LIMIT:
+        form.add_field("thumbnail", thumb.read_bytes(), filename=thumb.name,
+                       content_type="image/jpeg")
+    form.add_field(field, path.read_bytes(), filename=path.name,
+                   content_type="application/octet-stream")
     try:
-        async with session.post(
-            f"{API}/sendDocument", data=form,
-            timeout=aiohttp.ClientTimeout(total=300)) as r:
-            return await r.json(content_type=None)
+        async with session.post(f"{API}/{method}", data=form,
+                                timeout=aiohttp.ClientTimeout(total=300)) as resp:
+            data = await resp.json(content_type=None)
+        return bool(data.get("ok"))
     except Exception as e:
-        return {"ok": False, "description": f"Ошибка сети: {e}"}
+        log.warning("send_file: %s", e)
+        return False
 
 
-def register_link(path: str, name: str) -> str | None:
-    token = hashlib.sha256(f"{path}{random.random()}".encode()).hexdigest()[:24]
-    db_exec("INSERT INTO links (token, path, name, created) VALUES (?,?,?,?)",
-            (token, path, name, int(time.time())))
-    return f"{PUBLIC_URL}/f/{token}/{quote(name)}"
+def register_link(path: Path):
+    if not PUBLIC_URL:
+        return None
+    token = secrets.token_urlsafe(12)
+    LINKS_DIR.mkdir(parents=True, exist_ok=True)
+    dest = LINKS_DIR / f"{token}{path.suffix}"
+    shutil.copy2(path, dest)
+    link_index[token] = {"path": dest, "name": path.name,
+                         "expires": time.time() + LINK_TTL}
+    return f"{PUBLIC_URL}/f/{token}/{path.name}"
 
 
-async def do_download(token: str, choice: str) -> None:
-    ctx = PENDING.get(token)
-    if not ctx:
+def cleanup_links():
+    now = time.time()
+    for token in [t for t, v in link_index.items() if v["expires"] < now]:
+        v = link_index.pop(token)
+        try:
+            v["path"].unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def cleanup_cache():
+    """Чистит временные папки задач и следит за квотой LINKS_DIR."""
+    cleanup_links()
+    if TMP_DIR.exists():
+        for d in TMP_DIR.iterdir():
+            if d.is_dir() and d.name.startswith("job_") \
+                    and time.time() - d.stat().st_mtime > 6 * 3600:
+                shutil.rmtree(d, ignore_errors=True)
+    if LINKS_DIR.exists() and MAX_CACHE_MB > 0:
+        quota = MAX_CACHE_MB * 1024 * 1024
+        files = sorted(LINKS_DIR.iterdir(), key=lambda p: p.stat().st_mtime)
+        total = sum(p.stat().st_size for p in files if p.is_file())
+        for p in files:
+            if total <= quota:
+                break
+            link_index.pop(p.stem, None)
+            try:
+                total -= p.stat().st_size
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+# ----------------------------------------------------------------------------
+# Обработка одной ссылки
+# ----------------------------------------------------------------------------
+
+
+async def handle_url(chat_id, user_id, url, raw_text):
+    if user_hour_count(user_id) >= DOWNLOADS_PER_HOUR:
+        await send(chat_id, f"\u231B Лимит {DOWNLOADS_PER_HOUR} скачиваний в час исчерпан — попробуй позже.")
         return
-    chat_id = ctx["chat_id"]
-    reply_to = ctx["reply_to"]
-    info = ctx["info"]
-    url = ctx["url"]
-    fragment = ctx["fragment"]
-    menu_msg_id = ctx["menu_msg_id"]
-    label = label_for(choice)
+    meta_note = ""
+    fragment = parse_fragment(raw_text)
+    playlist = parse_playlist(raw_text)
+    if fragment:
+        a, b = fragment
+        meta_note += f"\u2702\uFE0F Фрагмент {fmt_ts(a)}\u2013{fmt_ts(b)}\n"
+    if playlist:
+        meta_note += f"\U0001F4CB Позиция плейлиста: {playlist}\n"
+    notice = await send(chat_id, f"\U0001F50E Смотрю видео\u2026\n{meta_note}")
+    notice_id = (notice.get("result") or {}).get("message_id")
 
     try:
-        ACTIVE_PER_CHAT[chat_id] = ACTIVE_PER_CHAT.get(chat_id, 0) + 1
-        await send_chat_action(chat_id, "upload_video")
-        workdir = make_workdir()
-        args = [
-            "-o", os.path.join(workdir, "%(title).70B.%(ext)s"),
-            "--newline",
-            "--progress-template", "PROG %(progress._percent_str)s %(progress._speed_str)s ETA %(progress._eta_str)s",
-            "--no-warnings",
-        ]
-        if choice.startswith("a"):
-            if FFMPEG:
-                args += ["-x", "--audio-format", "mp3",
-                         "--audio-quality", f"{choice[1:]}K"]
-                kind = "audio"
-            else:
-                args += ["-f", "ba/b"]
-                kind = "audio_raw"
-        else:
-            height = None if choice == "best" else int(choice[1:])
-            args += ["-f", format_for(height)]
-            kind = "video"
-            if FFMPEG:
-                args += ["--write-thumbnail"]
-        if fragment:
-            args += ["--download-sections", f"*{fragment[0]}-{fragment[1]}",
-                     "--force-keyframes-at-cuts"]
+        info = await fetch_info(url)
+    except RuntimeError as e:
+        await edit_or_send(chat_id, notice_id, f"\u274C {e}")
+        return
 
-        reporter = ProgressReporter(chat_id, menu_msg_id, label)
-        rc, _, err = await run_ytdlp(args + [url], on_progress=reporter)
+    if info.get("_type") == "playlist" and not playlist:
+        n = info.get("playlist_count") or len(info.get("entries") or [])
+        await edit_or_send(
+            chat_id, notice_id,
+            f"Это плейлист из {n} видео. Укажи номер: <code>{url} #1</code> или <code>#1-3</code>",
+        )
+        return
+    if info.get("_type") == "playlist":
+        entries = info.get("entries") or []
+        try:
+            first = int(str(playlist).split("-")[0])
+            info = entries[first - 1] if 0 < first <= len(entries) else {}
+        except (ValueError, IndexError):
+            info = {}
 
-        if rc != 0:
-            reason = short_reason(err) if err else ("таймаут" if rc is None else "yt-dlp вернул ошибку")
-            log.error(f"yt-dlp ошибка: {err[-1500:] if err else 'timeout'}")
-            await edit_text(chat_id, menu_msg_id,
-                            f"❌ Не получилось скачать ({label}).\nПричина: <code>{html.escape(reason[-250:])}</code>")
+    title = (info.get("title") or "видео").strip()
+    heights = collect_heights(info)
+    if not heights:
+        await edit_or_send(chat_id, notice_id,
+                           "\u274C Не нашёл видеоформаты у этого ролика. Возможно, он защищён или удалён.")
+        return
+    job_id = new_job(url, {
+        "title": title, "heights": heights,
+        "fragment": fragment, "playlist": playlist,
+    })
+    top = ", ".join(f"{h}p" for h in heights[:5])
+    has_ffmpeg = shutil.which("ffmpeg") is not None
+    await edit_or_send(
+        chat_id, notice_id,
+        f"\U0001F3AC <b>{title[:80]}</b>\nДоступно: {top}\nВыбирай качество:",
+        keyboard=build_menu(info, job_id, has_ffmpeg),
+    )
+
+
+async def edit_or_send(chat_id, msg_id, text, keyboard=None):
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if keyboard is not None:
+        payload["reply_markup"] = keyboard
+    if msg_id:
+        payload["message_id"] = msg_id
+        data = await tg("editMessageText", payload)
+        if data.get("ok"):
             return
+        payload.pop("message_id")
+    await tg("sendMessage", payload)
 
-        path = pick_file(workdir)
-        if not path:
-            await edit_text(chat_id, menu_msg_id,
-                            "❌ yt-dlp отработал, но файл не появился. Пришли ссылку ещё раз.")
+
+async def process_download(chat_id, user_id, job_id, choice):
+    job = jobs.get(job_id)
+    if not job:
+        await send(chat_id, "\U0001F550 Задача устарела — отправь ссылку заново.")
+        return
+    if not job.get("url"):
+        await send(chat_id, "\u274C Внутренняя ошибка: потерялась ссылка. Отправь её заново.")
+        return
+    if choice.startswith("h") and choice[1:].isdigit():
+        if int(choice[1:]) not in job["heights"]:
+            avail = ", ".join(f"{h}p" for h in job["heights"][:6])
+            await send(chat_id, f"\u274C Качество {choice[1:]}p недоступно у этого видео.\nДоступны: {avail}")
             return
+    outdir = TMP_DIR / f"job_{user_id % 1000:02d}_{job_id}"
+    shutil.rmtree(outdir, ignore_errors=True)
+    outdir.mkdir(parents=True, exist_ok=True)
 
-        size_mb = os.path.getsize(path) / 1024 / 1024
-        limit = MAX_AUDIO_MB if kind.startswith("audio") else MAX_VIDEO_MB
-        if size_mb > limit:
-            link = register_link(path, os.path.basename(path)) if PUBLIC_URL else None
-            extra = f"\nПрямая ссылка (24 ч): {link}" if link else \
-                f"\nЗадай PUBLIC_URL в .env — тогда большие файлы будут уезжать ссылкой."
-            await edit_text(chat_id, menu_msg_id,
-                            f"⚠️ Файл весит {size_mb:.1f} МБ — больше лимита Telegram ({limit} МБ).{extra}")
-            return
+    try:
+        args, kind, quality = build_download_cmd(job, choice, outdir)
+    except ValueError:
+        await send(chat_id, "\u274C Неизвестный выбор качества — выбери из списка.")
+        return
 
-        title = (info.get("title") or "TikTok").strip()
-        if kind == "video":
-            thumbnail = pick_thumbnail(workdir)
-            if thumbnail and thumbnail.endswith(".webp"):
-                thumbnail = await to_jpg(thumbnail) or thumbnail
-        else:
-            thumbnail = None
+    label = "Аудио" if kind == "audio" else f"Видео {quality}"
+    prog = await send(chat_id, f"\u23EC {label}: 0%")
+    msg_id = (prog.get("result") or {}).get("message_id")
+    t0 = time.time()
+    try:
+        code, _out, err = await run_ytdlp_progress(args, outdir, chat_id, msg_id, label)
+    except RuntimeError as e:
+        await edit_or_send(chat_id, msg_id, f"\u274C {e}")
+        shutil.rmtree(outdir, ignore_errors=True)
+        return
+    took = time.time() - t0
+    if code != 0:
+        await edit_or_send(chat_id, msg_id, f"\u274C yt-dlp ошибка: {short_err(err)}")
+        log.error("yt-dlp ошибка: %s", err[-800:])
+        shutil.rmtree(outdir, ignore_errors=True)
+        return
 
-        result = await send_media(chat_id, path, kind, title, reply_to, thumbnail)
-        if not result.get("ok"):
-            method = "sendVideo" if kind == "video" else "sendAudio"
-            log.warning(f"{method} не удался: {result.get('description')}")
-            result = await send_document(chat_id, path, reply_to)
+    path, thumb = find_output(outdir)
+    if not path:
+        await edit_or_send(chat_id, msg_id, "\u274C Файл не найден после скачивания.")
+        shutil.rmtree(outdir, ignore_errors=True)
+        return
+    size = path.stat().st_size
+    limit = limit_for(kind, quality)
+    if size > limit and not PUBLIC_URL:
+        await edit_or_send(chat_id, msg_id,
+                           f"\U0001F4E6 Файл {human(size)} больше лимита Telegram ({human(limit)}).\n"
+                           "Задай PUBLIC_URL в .env — тогда бот отдаст прямую ссылку.")
+        shutil.rmtree(outdir, ignore_errors=True)
+        return
 
-        if result.get("ok"):
-            db_exec(
-                "INSERT INTO stats (ts, chat_id, kind, quality, size_mb) VALUES (?,?,?,?,?)",
-                (int(time.time()), chat_id, kind, label, round(size_mb, 2)))
-            note = "Аудио из TikTok скачано." if kind.startswith("audio") else \
-                "Видео из TikTok скачано."
-            await edit_text(chat_id, menu_msg_id, f"✅ {note}")
-        else:
-            link = register_link(path, os.path.basename(path)) if PUBLIC_URL else None
-            if link:
-                await edit_text(chat_id, menu_msg_id,
-                                f"⚠️ Telegram не принял файл. Прямая ссылка (24 ч):\n{link}")
-            else:
-                await edit_text(chat_id, menu_msg_id,
-                                "⚠️ Telegram не принял файл (слишком большой?). "
-                                "Задай PUBLIC_URL в .env — будем отдавать ссылкой.")
+    cap = f"\U0001F3AC <b>{job['title'][:80]}</b>\n{quality} \u00B7 {human(size)} \u00B7 {took:.0f} \u0441"
+    ok = await send_file(chat_id, path, kind, thumb, cap)
+    link = register_link(path)
+    text = f"\u2705 Готово!\n{cap}"
+    if link:
+        text += f"\n\U0001F517 Прямая ссылка (24 \u0447): {link}"
+    await edit_or_send(chat_id, msg_id, text)
+    record_download(user_id, chat_id, kind, quality, size)
+    shutil.rmtree(outdir, ignore_errors=True)
 
+
+async def run_ytdlp_progress(args, outdir: Path, chat_id, msg_id, label):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        raise RuntimeError("yt-dlp не найден в системе — установи его: pip install yt-dlp")
+    pump = asyncio.ensure_future(pump_progress(proc, chat_id, msg_id, label))
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=600)
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise RuntimeError("Скачивание шло дольше 10 минут — прервано")
     finally:
-        ACTIVE_PER_CHAT[chat_id] = max(0, ACTIVE_PER_CHAT.get(chat_id, 1) - 1)
+        pump.cancel()
+    return (proc.returncode or 0,
+            out.decode("utf-8", "replace"),
+            err.decode("utf-8", "replace"))
 
+# ----------------------------------------------------------------------------
+# Обработчики Telegram-событий
+# ----------------------------------------------------------------------------
 
-# def cleanup_workdir(workdir: str) -> None:
-#     ...
+HELP = (
+    "Я скачиваю видео с TikTok \U0001F3B5\n\n"
+    "Просто пришли ссылку — я покажу доступные качества.\n"
+    "\u2022 <code>ссылка 1:20-2:05</code> — вырезать фрагмент\n"
+    "\u2022 <code>ссылка #3</code> или <code>#3-5</code> — позиция в плейлисте\n"
+    "\u2022 до 5 ссылок одним сообщением\n"
+    "\u2022 после файла — кнопки «Другое качество» и «Аудио»\n\n"
+    "/stats — статистика"
+)
 
-# ---------- Обработка апдейтов ----------
-
-HELP_TEXT = (
-    "🤖 <b>Бот для скачивания из TikTok</b>\n\n"
-    "Просто пришли ссылку на видео — покажу доступное качество, "
-    "а по кнопкам можно забрать видео или аудио (MP3).\n\n"
-    "• <b>Фрагмент:</b> пришли ссылку и интервал: <code>ссылка 1:20-2:05</code>\n"
-    "• <b>Несколько ссылок:</b> до 5 в одном сообщении\n"
-    "• /stats — моя статистика скачиваний\n\n"
-    "Поддерживается только TikTok."
+START = (
+    "Привет! Кидай ссылку на TikTok \U0001F3B5\n"
+    "Я предложу качества и аудио. Справка: /help"
 )
 
 
-async def cmd_stats(chat_id: int) -> None:
-    total, size = db_query(
-        "SELECT COUNT(*), COALESCE(SUM(size_mb),0) FROM stats")[0]
-    audio, audio_mb = db_query(
-        "SELECT COUNT(*), COALESCE(SUM(size_mb),0) FROM stats WHERE kind LIKE 'audio%'")[0]
-    video, video_mb = db_query(
-        "SELECT COUNT(*), COALESCE(SUM(size_mb),0) FROM stats WHERE kind = 'video'")[0]
-    text = (
-        f"📊 <b>Статистика бота</b>\n\n"
-        f"Всего скачано: <b>{total}</b> файлов, {size:.1f} МБ\n"
-        f"🎬 Видео: {video} ({video_mb:.1f} МБ)\n"
-        f"🎵 Аудио: {audio} ({audio_mb:.1f} МБ)")
-    await send_message(chat_id, text)
+async def on_update(update_msg: dict):
+    msg = update_msg
+    chat_id = msg["chat"]["id"]
+    user_id = (msg.get("from") or {}).get("id", 0)
+    DB.execute("INSERT OR IGNORE INTO users VALUES (?,?)", (user_id, time.time()))
+    DB.commit()
+    text = (msg.get("text") or "").strip()
 
-
-async def process_url(chat_id: int, url: str, reply_to: int | None,
-                      fragment: tuple[str, str] | None = None) -> None:
-    if not rate_ok(chat_id):
-        await send_message(chat_id,
-                           f"Лимит {DOWNLOADS_PER_HOUR} скачиваний в час на человека. Попробуй позже 🙂",
-                           reply_to=reply_to)
+    if text == "/start":
+        await send(chat_id, START)
+        return
+    if text == "/help":
+        await send(chat_id, HELP)
+        return
+    if text == "/stats":
+        await send(chat_id, stats_text())
+        return
+    if not text:
+        await send(chat_id, "Пришли ссылку на TikTok \U0001F3B5")
         return
 
-    info, err = await fetch_info(url)
-    if info is None:
-        await send_message(chat_id,
-                           f"Не удалось получить информацию о видео.\nПричина: <code>{html.escape(err[:250])}</code>",
-                           reply_to=reply_to)
+    urls = extract_tiktok_urls(text)
+    if not urls:
+        await send(chat_id, "\U0001F6AB Я работаю только с TikTok. Пришли ссылку на видео с tiktok.com")
         return
+    if len(urls) > MAX_LINKS_PER_MESSAGE:
+        urls = urls[:MAX_LINKS_PER_MESSAGE]
+        await send(chat_id, f"\u2139\uFE0F Обрабатываю первые {MAX_LINKS_PER_MESSAGE} ссылок.")
+    for url in urls:
+        await handle_url(chat_id, user_id, url, text)
 
-    title = (info.get("title") or "Без названия").strip()
-    heights = heights_of(info)
-    dur = info.get("duration") or 0
-    token = hashlib.sha256(f"{url}{time.time()}{random.random()}".encode()).hexdigest()[:16]
-    menu = fix_menu_tokens(build_menu(info), token)
-    kb_caption = " с обложкой" if FFMPEG else ""
 
-    msg = await send_message(
-        chat_id,
-        f"🎬 <b>{html.escape(title[:120])}</b>\n"
-        f"Высоты: {', '.join(str(h) + 'p' for h in sorted(heights, reverse=True)) or '—'}"
-        + (f" · {dur // 60}:{dur % 60:02d}" if dur else "")
-        + (f"\n\nРежу фрагмент {fragment[0]}–{fragment[1]}" if fragment else "")
-        + f"\n\nВыбери качество или формат{kb_caption}:",
-        reply_to=reply_to,
-        keyboard=menu,
-    )
-    if not msg.get("ok"):
-        log.warning(f"sendMessage (меню) не удался: {msg.get('description')}")
+async def on_callback(cb: dict):
+    data = cb.get("data", "")
+    cb_id = cb.get("id")
+    msg = cb.get("message") or {}
+    chat_id = msg.get("chat", {}).get("id")
+    user_id = (cb.get("from") or {}).get("id", 0)
+
+    if not data.startswith("dl:"):
+        await answer_cb(cb_id)
         return
-
-    PENDING[token] = {
-        "born": time.monotonic(),
-        "chat_id": chat_id,
-        "reply_to": reply_to,
-        "info": info,
-        "url": url,
-        "fragment": fragment,
-        "menu_msg_id": msg["result"]["message_id"],
-    }
-
-
-async def on_callback(cq: dict) -> None:
-    data = cq.get("data") or ""
-    if not data.startswith("q|"):
+    parts = data.split(":", 2)
+    if len(parts) != 3:
+        await answer_cb(cb_id)
         return
-    _, token, choice = data.split("|", 2)
-    chat_id = cq["message"]["chat"]["id"]
-    message_id = cq["message"]["message_id"]
-
-    ctx = PENDING.get(token)
-    if not ctx:
-        await answer_callback(cq["id"], "Сессия устарела — пришли ссылку заново 🙂")
+    _, job_id, choice = parts
+    key = f"{job_id}:{choice}"
+    if key in processed_callbacks:
+        await answer_cb(cb_id, "Этот выбор уже обработан \U0001F642")
         return
+    processed_callbacks.add(key)
 
-    if not mark_processed(token, choice):
-        await answer_callback(cq["id"], "Этот выбор уже обработан 🙂")
+    job = jobs.get(job_id)
+    if not job:
+        await answer_cb(cb_id, "Задача устарела — отправь ссылку заново", alert=True)
         return
-
-    heights = heights_of(ctx["info"])
-    problem = validate_choice(choice, heights)
-    if problem:
-        await answer_callback(cq["id"], problem, alert=True)
-        PROCESSED.remove(f"{token}|{choice}")
-        return
-
-    label = label_for(choice)
-    ctx["menu_msg_id"] = message_id
-    await edit_text(chat_id, message_id, f"⏬ Скачиваю ({label})…")
-    asyncio.create_task(do_download(token, choice))
-    await answer_callback(cq["id"])
-
-
-async def handle_update(update: dict) -> None:
-    msg = update.get("message")
-    if msg:
-        chat_id = msg["chat"]["id"]
-        text = (msg.get("text") or "").strip()
-        if text.startswith("/start"):
-            await send_message(
-                chat_id,
-                "Привет! Пришли ссылку на видео из TikTok — покажу доступное "
-                "качество и скачаю без водяного знака. Можно попросить и аудио (MP3) 🙂",
-                reply_to=None)
+    if choice.startswith("h") and choice[1:].isdigit():
+        if int(choice[1:]) not in job["heights"]:
+            avail = ", ".join(f"{h}p" for h in job["heights"][:6])
+            await answer_cb(cb_id, f"Качество {choice[1:]}p недоступно. Доступны: {avail}", alert=True)
+            processed_callbacks.discard(key)
             return
-        if text.startswith("/help"):
-            await send_message(chat_id, HELP_TEXT)
-            return
-        if text.startswith("/stats"):
-            await cmd_stats(chat_id)
-            return
-
-        urls = [u for u in extract_urls(text) if is_tiktok(u)]
-        if not urls:
-            if extract_urls(text):
-                await send_message(chat_id,
-                                   "Я работаю только с TikTok. Пришли ссылку на видео оттуда 🙂")
-            elif text:
-                await send_message(chat_id, "Пришли, пожалуйста, ссылку на видео из TikTok 🙂")
-            return
-
-        fragment = parse_fragment(text)
-        to_process = urls[:MAX_BATCH]
-        if len(to_process) < len(urls):
-            await send_message(chat_id, f"Беру первые {MAX_BATCH} ссылок из сообщения.")
-        if len(to_process) > 1:
-            await send_message(chat_id, f"Качаю {len(to_process)} ссылки параллельно — минуточку.")
-        if ACTIVE_PER_CHAT.get(chat_id, 0) + len(to_process) > 10:
-            await send_message(chat_id, "Слишком много активных скачиваний — подожди, пока закончатся текущие 🙂")
-            return
-        for u in to_process:
-            asyncio.create_task(process_url(chat_id, u, msg.get("message_id"), fragment))
+    if choice.startswith("a") and choice not in ("a320", "a192", "a128", "aorig"):
+        await answer_cb(cb_id, "Неизвестный выбор — выбери из списка.", alert=True)
+        processed_callbacks.discard(key)
         return
 
-    cq = update.get("callback_query")
-    if cq:
-        asyncio.create_task(on_callback(cq))
+    # Кнопки умирают: убираем клавиатуру и ставим статус
+    label = "Аудио" if choice.startswith("a") else f"Видео {choice[1:]}p"
+    try:
+        await tg("editMessageText", {
+            "chat_id": chat_id, "message_id": msg.get("message_id"),
+            "text": f"\u23EC Скачиваю: {label}\u2026",
+        })
+    except Exception:
+        pass
+    await answer_cb(cb_id)
+
+    try:
+        await process_download(chat_id, user_id, job_id, choice)
+    except Exception:
+        log.exception("process_download failed")
+        await send(chat_id, "\u274C Внутренняя ошибка, попробуй ещё раз.")
+
+# ----------------------------------------------------------------------------
+# HTTP-сервер: вебхук + раздача файлов
+# ----------------------------------------------------------------------------
 
 
-# ---------- Поллер / вебхук ----------
+async def h_webhook(request: web.Request) -> web.Response:
+    if WEBHOOK_SECRET:
+        header = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if header != WEBHOOK_SECRET:
+            return web.Response(status=403, text="forbidden")
+    try:
+        update = await request.json()
+    except Exception:
+        return web.Response(status=400, text="bad json")
+    asyncio.ensure_future(dispatch(update))
+    return web.Response(text="ok")
 
 
-async def poller() -> None:
+async def h_file(request: web.Request) -> web.Response:
+    token = request.match_info.get("token", "")
+    v = link_index.get(token)
+    if not v or v["expires"] < time.time():
+        return web.Response(status=404, text="Ссылка устарела или не существует (24 ч)")
+    if not v["path"].is_file():
+        return web.Response(status=410, text="Файл уже удалён")
+    return web.FileResponse(v["path"], headers={
+        "Content-Disposition": f'attachment; filename="{v["name"]}"',
+    })
+
+
+async def h_root(request: web.Request) -> web.Response:
+    return web.Response(text="dl-bot alive")
+
+# ----------------------------------------------------------------------------
+# Диспетчер апдейтов и long polling
+# ----------------------------------------------------------------------------
+
+
+async def dispatch(update: dict):
+    try:
+        if "callback_query" in update:
+            await on_callback(update["callback_query"])
+        elif "message" in update:
+            await on_update(update["message"])
+    except Exception:
+        log.exception("dispatch error")
+
+
+async def long_polling():
     offset = 0
-    log.info("Начинаю long polling")
     while True:
         try:
-            data = await tg(
-                "getUpdates",
-                {"offset": offset, "timeout": 30,
-                 "allowed_updates": ["message", "callback_query"]},
-                timeout=40)
+            async with session.get(
+                f"{API}/getUpdates",
+                params={"offset": offset, "timeout": 30},
+                timeout=aiohttp.ClientTimeout(total=40),
+            ) as resp:
+                data = await resp.json(content_type=None)
             if not data.get("ok"):
-                log.error(f"getUpdates: {data.get('description')}")
+                log.warning("getUpdates: %s", data.get("description"))
                 await asyncio.sleep(3)
                 continue
-            for update in data.get("result", []):
-                offset = max(offset, update["update_id"] + 1)
-                asyncio.create_task(handle_update(update))
-        except Exception as e:
-            log.exception(f"Ошибка в поллере: {e}")
+            for upd in data.get("result", []):
+                offset = max(offset, upd["update_id"] + 1)
+                await dispatch(upd)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("polling error")
             await asyncio.sleep(3)
 
 
-async def webhook_handler(request: web.Request) -> web.Response:
-    if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
-        return web.Response(status=403, text="forbidden")
-    try:
-        update = await request.json()
-        asyncio.create_task(handle_update(update))
-    except Exception:
-        log.exception("webhook: ошибка разбора апдейта")
-    return web.json_response({"ok": True})
-
-
-async def serve_file(request: web.Request) -> web.StreamResponse:
-    token = request.match_info["token"]
-    rows = db_query("SELECT path, name, created FROM links WHERE token = ?", (token,))
-    if not rows:
-        return web.Response(status=404, text="Ссылка не найдена или устарела")
-    path, name, created = rows[0]
-    if time.time() - created > 86400 or not os.path.isfile(path):
-        return web.Response(status=410, text="Файл больше не доступен (24 часа истекли)")
-    return web.FileResponse(path, headers={
-        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
-
-
-async def health(request: web.Request) -> web.Response:
-    return web.json_response({"ok": True})
-
-
-# ---------- Чистка ----------
-
-
-def _disk_usage_mb() -> float:
-    total = 0
-    for root, _, files in os.walk(TMP_DIR):
-        for f in files:
-            try:
-                total += os.path.getsize(os.path.join(root, f))
-            except OSError:
-                pass
-    return total / 1024 / 1024
-
-
-def delete_old_files(max_age_hours: float = 24.0, cache_quota_mb: int = MAX_CACHE_MB) -> None:
-    now = time.time()
-    entries = []
-    for root, _, files in os.walk(TMP_DIR):
-        for f in files:
-            p = os.path.join(root, f)
-            try:
-                st = os.stat(p)
-            except OSError:
-                continue
-            entries.append((st.st_mtime, st.st_size, p))
-    for mtime, _, p in entries:
-        if now - mtime > max_age_hours * 3600:
-            try:
-                os.remove(p)
-                db_exec("DELETE FROM links WHERE path = ?", (p,))
-            except OSError:
-                pass
-    # Квота диска: удаляем самые старые, пока не влезем
-    remaining = [e for e in entries if now - e[0] <= max_age_hours * 3600]
-    remaining.sort()
-    total_mb = sum(s for _, s, _ in remaining) / 1024 / 1024
-    for mtime, size, p in remaining:
-        if total_mb <= cache_quota_mb:
-            break
-        try:
-            os.remove(p)
-            db_exec("DELETE FROM links WHERE path = ?", (p,))
-            total_mb -= size / 1024 / 1024
-        except OSError:
-            pass
-    # Хвосты служебных структур
-    cutoff = time.monotonic() - 3600
-    for token in [t for t, c in list(PENDING.items())
-                  if time.monotonic() - c.get("born", 0) > 3600]:
-        PENDING.pop(token, None)
-async def cleanup_loop() -> None:
+async def maintenance_loop():
     while True:
         await asyncio.sleep(3600)
         try:
-            delete_old_files()
-            log.info(f"Чистка кэша: {_disk_usage_mb():.1f} МБ занято")
+            cleanup_jobs()
+            cleanup_cache()
         except Exception:
-            log.exception("Чистка кэша упала")
+            log.exception("maintenance error")
+
+# ----------------------------------------------------------------------------
+# Запуск
+# ----------------------------------------------------------------------------
 
 
-# ---------- Запуск ----------
+async def setup_webhook() -> bool:
+    if not WEBHOOK_URL:
+        return False
+    payload = {"url": WEBHOOK_URL,
+               "allowed_updates": ["message", "callback_query"],
+               "drop_pending_updates": True}
+    if WEBHOOK_SECRET:
+        payload["secret_token"] = WEBHOOK_SECRET
+    data = await tg("setWebhook", payload)
+    ok = bool(data.get("ok"))
+    log.info("Вебхук: %s", data.get("description") or ("установлен" if ok else "ошибка"))
+    return ok
 
 
-async def main() -> None:
+async def main():
     global session
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
     session = aiohttp.ClientSession()
+    await setup_webhook()
 
-    me = await tg("getMe", timeout=15)
-    if not me.get("ok"):
-        print(f"ОШИБКА: токен не работает: {me.get('description')}")
-        await session.close()
-        sys.exit(1)
-    username = me["result"]["username"]
-    log.info(f"Бот @{username} запущен (TikTok-only)")
-
-    await tg("setMyCommands", {"commands": [
-        {"command": "start", "description": "Начать работу"},
-        {"command": "help", "description": "Что умеет бот"},
-        {"command": "stats", "description": "Статистика скачиваний"},
-    ]})
-
-    port = int(os.getenv("SERVER_PORT") or os.getenv("WEB_PORT") or "8080")
-    app = web.Application(client_max_size=1 * 1024 * 1024)
-    app.router.add_get("/health", health)
-    app.router.add_get("/f/{token}/{name}", serve_file)
-    if WEBHOOK_URL:
-        app.router.add_post("/webhook", webhook_handler)
+    app = web.Application()
+    app.router.add_post("/webhook", h_webhook)
+    app.router.add_get("/f/{token}/{name}", h_file)
+    app.router.add_get("/f/{token}", h_file)
+    app.router.add_get("/", h_root)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port)
+    site = web.TCPSite(runner, LISTEN_HOST, PORT)
     await site.start()
-    log.info(f"Веб-сервер слушает порт {port}")
+    log.info("Веб-сервер слушает порт %d", PORT)
 
-    cleanup_task = asyncio.create_task(cleanup_loop())
+    me = await tg("getMe")
+    if me.get("ok"):
+        log.info("Бот @%s запущен", me["result"]["username"])
 
-    try:
-        if WEBHOOK_URL:
-            await tg("deleteWebhook", {"drop_pending_updates": False})
-            ok = await tg("setWebhook", {
-                "url": WEBHOOK_URL,
-                "secret_token": WEBHOOK_SECRET,
-                "allowed_updates": ["message", "callback_query"],
-            })
-            if ok.get("ok"):
-                log.info(f"Вебхук установлен: {WEBHOOK_URL}")
-                while True:
-                    await asyncio.sleep(3600)
-            else:
-                log.error(f"setWebhook не удался: {ok.get('description')} — перехожу на polling")
-        else:
-            await tg("deleteWebhook", {"drop_pending_updates": False})
-            await poller()
-    finally:
-        cleanup_task.cancel()
-        await runner.cleanup()
-        await session.close()
+    tasks = [asyncio.create_task(maintenance_loop())]
+    if not WEBHOOK_URL:
+        await tg("deleteWebhook", {"drop_pending_updates": True})
+        log.info("Режим: long polling")
+        tasks.append(asyncio.create_task(long_polling()))
+    else:
+        log.info("Режим: вебхук %s", WEBHOOK_URL)
+
+    await asyncio.gather(*tasks)
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("Остановка")
+        log.info("Остановлено вручную")
