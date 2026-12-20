@@ -1,2 +1,1 @@
-aiogram>=3.4
-yt-dlp
+aiohttp>=3.9

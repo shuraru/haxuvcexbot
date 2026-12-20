@@ -1,0 +1,13 @@
+[Unit]
+Description=Video Download Bot
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/videobot
+ExecStart=/usr/bin/python3 /opt/videobot/video_bot.py
+Restart=always
+RestartSec=5
+User=videobot
+
+[Install]
+WantedBy=multi-user.target
