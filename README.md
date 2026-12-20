@@ -1,68 +1,55 @@
-# video_bot — Telegram-бот для скачивания видео
+# TikTok Downloader Bot
 
-TikTok, Instagram, YouTube. Выбор качества по реальным форматам, аудио
-mp3/m4a, фрагменты, плейлисты, живой прогресс, статистика, прямые ссылки
-на файлы.
+Telegram-бот для скачивания видео и аудио из TikTok. Только TikTok — другие
+ссылки бот вежливо отклоняет.
 
-## Установка на сервер (long polling — самый простой путь)
+## Установка на сервер (systemd)
 
-```bash
-sudo mkdir -p /opt/videobot
-# залить файлы проекта в /opt/videobot
-cd /opt/videobot
-cp .env.example .env && nano .env        # вписать MAIN_BOT_TOKEN
-sudo apt update && sudo apt install -y python3-pip ffmpeg
-pip3 install -r requirements.txt
+    sudo apt install -y python3-pip ffmpeg
+    sudo mkdir -p /opt/videobot && sudo chown $USER /opt/videobot
+    # распакуй файлы в /opt/videobot
+    pip3 install -r requirements.txt
 
-sudo cp videobot.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now videobot
-journalctl -u videobot -f                # лог в реальном времени
-```
+    cp .env.example .env      # впиши MAIN_BOT_TOKEN от @BotFather
 
-Бот сам поднимается после падения и перезагрузки сервера.
-В сервисе указан User=videobot — создайте пользователя, если запускаете
-не от себя: `sudo adduser --disabled-password --gecos "" videobot`.
+    sudo cp videobot.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now videobot
+    journalctl -u videobot -f        # лог в реальном времени
 
-## Через Docker (вместо systemd)
+## Установка через Docker
 
-```bash
-docker build -t video-bot .
-docker run -d --name video-bot --env-file .env -p 8080:8080 video-bot
-```
+    docker build -t tiktok-bot .
+    docker run -d --name tiktok-bot --env-file .env -p 8080:8080 tiktok-bot
+    docker logs -f tiktok-bot
 
-В образ уже вшиты **yt-dlp и ffmpeg** — ошибка
-`FileNotFoundError: yt-dlp` в этом образе невозможна, потому что
-requirements.txt (с yt-dlp) ставится слоем RUN ещё при сборке.
-Проверка внутри контейнера:
-`docker exec -it video-bot yt-dlp --version`
+ffmpeg уже в образе — MP3 работает сразу.
 
-## HTTPS и вебхук
+## Как пользоваться
 
-- Вебхук Telegram принимает **только HTTPS**. Если домена с сертификатом
-  нет — оставьте long polling (не заполняйте WEBHOOK_URL), это полноценный
-  режим, ничего ограничивать не нужно.
-- `WEBHOOK_SECRET` — любая случайная строка; Telegram прикладывает её к
-  каждому запросу, бот проверяет заголовок и отбрасывает чужие.
+- Пришли ссылку на видео TikTok — бот покажет доступные качества кнопками.
+- Качество: 1080p / 720p / 480p / 360p / «Лучшее» (кнопки строятся по реальным
+  форматам видео; недоступное качество — вежливая ошибка со списком).
+- Аудио: MP3 128 / 192 / 320 кбит/с (ffmpeg) или исходный аудиопоток (без ffmpeg).
+- Фрагмент: `ссылка 1:20-2:05` — скачает только кусок.
+- До 5 ссылок одним сообщением — качаются параллельно.
+- Кнопки исчезают после первого нажатия; повторный клик не ломает бота.
+- /stats — сколько скачано, объём, разбивка видео/аудио.
 
-## Прямые ссылки на файлы
+## Переменные окружения
 
-Заполните `PUBLIC_URL` (например, https://bot.example.com) — к каждому
-файлу бот будет прикладывать ссылку на 24 часа. Лимит Telegram в 50 МБ
-перестаёт быть потолком: даже «не поместившийся» файл можно забрать по
-ссылке. Нужен открытый порт (PORT, по умолчанию 8080) — в файрволе
-(`ufw allow 8080`) и в панели хостера.
+- MAIN_BOT_TOKEN — токен бота (обязательно).
+- COOKIES_FILE — файл cookies.txt для TikTok, если платформа просит логин.
+- PUBLIC_URL — https://твой-домен: включает прямые ссылки на файлы (24 часа).
+- WEBHOOK_URL — https://твой-домен/webhook: режим вебхука вместо polling.
+  Telegram принимает только https. Без сертификата оставь пустым.
+- MAX_CACHE_MB — квота кэша на диске (по умолчанию 1000).
+- DOWNLOADS_PER_HOUR — лимит скачиваний на пользователя (по умолчанию 30).
+- SERVER_PORT — порт веб-сервера (по умолчанию 8080).
 
-## Возможности в чате
+## Проверка
 
-- Кнопки качества строятся из реально доступных форматов видео
-- `⚡️ Лучшее` и `🎵 Аудио mp3` (или m4a, если ffmpeg не установлен)
-- Фрагмент: `ссылка 1:20-2:05`
-- Плейлист: `ссылка #3` или `#3-5`
-- До 5 ссылок одним сообщением, качаются параллельно
-- `/stats` — статистика скачиваний (SQLite, файл stats.db)
-- Кнопки «умирают» после клика, повторный клик игнорируется,
-  недоступное качество подсказывает список доступных высот
-- Лимит скачиваний на пользователя (DOWNLOADS_PER_HOUR) и чёрный список
-  доменов (BLACKLIST_DOMAINS)
-- Кэш файлов чистится по квоте MAX_CACHE_MB и по возрасту (2 часа)
+    curl http://localhost:8080/health        # {"ok": true}
+    yt-dlp --version                         # версия > 2024
+
+Если бот молчит — смотри journalctl -u videobot -n 50 (или docker logs).
