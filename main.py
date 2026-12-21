@@ -1,25 +1,34 @@
-#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Транскрибатор: расшифровка голосовых, аудио и видео в текст.
-Чистый aiohttp + faster-whisper, без внешних фреймворков.
-Точка входа для Bothost: main.py
+Telegram-бот расшифровки голосовых и аудио (Whisper на сервере).
+Работает на Bothost: точка входа main.py, зависимости из requirements.txt.
 """
-
 import asyncio
-import json
 import logging
 import os
 import re
-import sqlite3
+import shutil
 import tempfile
 import time
-import uuid
 from pathlib import Path
 
-import aiohttp
+# ВАЖНО: импортируем подмодуль web явно — иначе aiohttp.web недоступен
+from aiohttp import web, ClientSession, ClientTimeout
 
-# ---------- логи ----------
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+try:
+    import imageio_ffmpeg
+    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:
+    FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
+
+from faster_whisper import WhisperModel
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s,%(msecs)03d %(levelname)s %(name)s: %(message)s",
@@ -27,156 +36,107 @@ logging.basicConfig(
 )
 log = logging.getLogger("transcribe")
 
-# ---------- конфиг ----------
-TOKEN = os.getenv("BOT_TOKEN", "")
-API = f"https://api.telegram.org/bot{TOKEN}"
-SECRET = os.getenv("WEBHOOK_SECRET", "webhook")  # и путь, и секрет
-DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
-MODELS_DIR = Path(os.getenv("MODELS_DIR", str(DATA_DIR / "models")))
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
-MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "19"))  # Bot API отдаёт боту файлы до 20 МБ
-MAX_DUR_SEC = int(os.getenv("MAX_DURATION_SEC", "1800"))  # полчаса аудио
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
+PORT = int(os.getenv("PORT", "8080"))
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base").strip().lower()
+DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
+MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "19"))
+MAX_QUEUE = int(os.getenv("MAX_QUEUE", "3"))
+
+if not WEBHOOK_URL:
+    for cand in ("PUBLIC_URL", "BASE_URL", "BOT_URL", "APP_URL"):
+        v = os.getenv(cand, "").strip()
+        if v:
+            WEBHOOK_URL = v.rstrip("/")
+            break
+
+WHISPER_SECRET = os.getenv("WEBHOOK_SECRET", "").strip() or "webhook"
+LANG_DEFAULT = os.getenv("DEFAULT_LANG", "").strip() or None
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-MODELS_DIR.mkdir(parents=True, exist_ok=True)
+MODEL_DIR = DATA_DIR / "models"
+MODEL_DIR.mkdir(exist_ok=True)
 
-LANGS = {"ru", "en", "de", "fr", "es", "it", "uk", "kk", "auto"}
+API = f"https://api.telegram.org/bot{BOT_TOKEN}"
+HTTP = ClientTimeout(total=180, connect=30, sock_read=120)
+DL_TIMEOUT = ClientTimeout(total=600, connect=30, sock_read=300)
 
-HELP = (
-    "🎧 Я расшифровываю голосовые, аудио и видео в текст.\n\n"
-    "• Просто отправь голосовое, кружок или аудиофайл\n"
-    "• /lang ru — расшифровывать на русском (язык известен заранее)\n"
-    "• /lang auto — автоопределение (по умолчанию)\n"
-    "• /stats — статистика\n\n"
-    "Аудио никуда не отправляется: всё расшифровывается на этом сервере."
-)
-
-# ---------- БД ----------
-DB_PATH = DATA_DIR / "stats.db"
+_session = None
 
 
-def db_exec(query: str, params: tuple = ()) -> None:
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        conn.execute(query, params)
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def db_one(query: str, params: tuple = ()):
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        return conn.execute(query, params).fetchone()
-    finally:
-        conn.close()
-
-
-def init_db() -> None:
-    db_exec(
-        "CREATE TABLE IF NOT EXISTS jobs ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-        "user_id INTEGER, kind TEXT, duration REAL, work_time REAL, ts INTEGER)"
-    )
-    db_exec(
-        "CREATE TABLE IF NOT EXISTS users ("
-        "user_id INTEGER PRIMARY KEY, lang TEXT DEFAULT 'auto', ts INTEGER)"
-    )
-
-
-init_db()
-
-
-def user_lang(user_id: int) -> str:
-    row = db_one("SELECT lang FROM users WHERE user_id=?", (user_id,))
-    return (row[0] if row else "auto") or "auto"
-
-
-def set_user_lang(user_id: int, lang: str) -> None:
-    db_exec(
-        "INSERT INTO users (user_id, lang, ts) VALUES (?,?,?) "
-        "ON CONFLICT(user_id) DO UPDATE SET lang=excluded.lang, ts=excluded.ts",
-        (user_id, lang, int(time.time())),
-    )
-
-
-# ---------- Telegram API ----------
-session: aiohttp.ClientSession | None = None
-
-
-async def tg(method: str, payload: dict | None = None, timeout: int = 35) -> dict:
-    """Вызов Telegram Bot API. payload можно не передавать."""
-    assert session is not None
-    async with session.post(
-        f"{API}/{method}",
-        json=payload or {},
-        timeout=aiohttp.ClientTimeout(total=timeout),
-    ) as resp:
-        data = await resp.json(content_type=None)
+async def tg(method: str, payload=None):
+    """Вызов метода Bot API. payload можно не передавать."""
+    body = payload or {}
+    async with _session.post(f"{API}/{method}", json=body) as r:
+        data = await r.json(content_type=None)
     if not data.get("ok"):
-        log.error("TG %s ошибка: %s", method, data.get("description"))
-    return data
+        desc = data.get("description", "?")
+        log.warning("tg %s -> %s", method, desc)
+        if "retry_after" in desc.lower():
+            try:
+                await asyncio.sleep(int(re.search(r"\d+", desc).group()) + 1)
+            except Exception:
+                await asyncio.sleep(3)
+        return None
+    return data.get("result")
 
 
-async def send_message(chat_id: int, text: str, reply_to: int | None = None) -> None:
-    # Telegram ограничивает сообщение 4096 символами — режем на куски
-    for chunk_start in range(0, len(text), 3800):
-        chunk = text[chunk_start : chunk_start + 3800]
-        payload: dict = {"chat_id": chat_id, "text": chunk}
-        if reply_to:
-            payload["reply_to_message_id"] = reply_to
-        await tg("sendMessage", payload)
-
-
-async def send_chat_action(chat_id: int, action: str = "typing") -> None:
-    try:
-        await tg("sendChatAction", {"chat_id": chat_id, "action": action})
-    except Exception:
-        pass
-
-
-async def download_file(file_id: str, dest: Path) -> None:
-    """Скачивание файла через Bot API: getFile -> file_path -> https url."""
-    info = await tg("getFile", {"file_id": file_id}, timeout=30)
-    fp = info.get("result", {}).get("file_path")
-    if not fp:
-        raise RuntimeError("Telegram не отдал file_path (файл слишком большой?)")
-    url = f"https://api.telegram.org/file/bot{TOKEN}/{fp}"
-    assert session is not None
-    async with session.get(url, timeout=aiohttp.ClientTimeout(total=300)) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"Не удалось скачать файл: HTTP {resp.status}")
-        with open(dest, "wb") as f:
-            async for chunk in resp.content.iter_chunked(1 << 16):
-                f.write(chunk)
-
-
-async def send_document(chat_id: int, path: Path) -> None:
-    assert session is not None
+async def tg_upload_file(method: str, field: str, filename: str, data: bytes, caption: str = None):
+    import aiohttp
     form = aiohttp.FormData()
-    form.add_field("chat_id", str(chat_id))
-    form.add_field("document", path.read_bytes(),
-                   filename=path.name, content_type="text/plain")
-    async with session.post(f"{API}/sendDocument", data=form) as resp:
-        data = await resp.json(content_type=None)
-    if not data.get("ok"):
-        log.error("sendDocument ошибка: %s", data.get("description"))
+    form.add_field(field, data, filename=filename, content_type="application/octet-stream")
+    if caption:
+        form.add_field("caption", caption)
+    async with _session.post(f"{API}/{method}", data=form) as r:
+        resp = await r.json(content_type=None)
+    if not resp.get("ok"):
+        log.warning("tg %s (file) -> %s", method, resp.get("description", "?"))
+        return None
+    return resp.get("result")
 
 
-# ---------- Whisper ----------
-WHISPER = None
+async def send(chat_id, text, reply_to=None):
+    return await tg("sendMessage", {
+        "chat_id": chat_id,
+        "text": text[:4096],
+        **({"reply_to_message_id": reply_to} if reply_to else {}),
+    })
+
+
+_model = None
 
 
 def load_model():
-    global WHISPER
-    if WHISPER is not None:
-        return WHISPER
-    from faster_whisper import WhisperModel  # noqa: PLC0415 — тяжёлый импорт по требованию
+    global _model
+    if _model is None:
+        log.info("Загрузка модели Whisper '%s'...", WHISPER_MODEL)
+        t0 = time.time()
+        _model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8",
+                              download_root=str(MODEL_DIR))
+        log.info("Модель загружена за %.1f с", time.time() - t0)
+    return _model
 
-    log.info("Загружаю модель %s...", WHISPER_MODEL)
-    WHISPER = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8",
-                           download_root=str(MODELS_DIR))
-    return WHISPER
+
+queue = asyncio.Queue()
+
+KIND = {
+    "voice": "Голосовое",
+    "audio": "Аудио",
+    "video": "Видео",
+    "video_note": "Видеокружок",
+    "document": "Файл",
+}
+
+
+def pick_media(msg: dict):
+    for key in ("voice", "audio", "video", "video_note"):
+        if key in msg:
+            return key, msg[key]
+    doc = msg.get("document") or {}
+    if doc.get("mime_type", "").startswith(("audio/", "video/")):
+        return "document", doc
+    return None, None
 
 
 def fmt_time(sec: float) -> str:
@@ -186,234 +146,296 @@ def fmt_time(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def run_transcribe(wav_path: str, lang: str) -> tuple[str, str]:
-    """Блокирующая расшифровка. Возвращает (текст с таймкодами, длительность)."""
-    model = load_model()
-    kwargs = {"beam_size": 5}
-    if lang and lang != "auto":
-        kwargs["language"] = lang
-    segments, info = model.transcribe(wav_path, **kwargs)
-    duration = info.duration
-    parts: list[str] = []
-    cur_min = -1
-    for seg in segments:
-        if seg.end - seg.start >= 60 or int(seg.start // 60) != cur_min:
-            parts.append(f"\n[{fmt_time(seg.start)}] ")
-            cur_min = int(seg.start // 60)
-        parts.append(seg.text.strip() + " ")
-    text = "".join(parts).strip()
-    if not text:
-        text = "Речь не распознана."
-    return text, fmt_time(duration)
+def split_text(text: str, limit: int = 3800):
+    parts = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        parts.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    if text:
+        parts.append(text)
+    return parts
 
 
-# ---------- очередь задач ----------
-queue: asyncio.Queue = asyncio.Queue(maxsize=8)
+LANG_RE = re.compile(r"^/lang\s+([a-z]{2,3})$", re.I)
 
 
-async def worker() -> None:
-    while True:
-        task = await queue.get()
+def resolve_lang_arg(text: str):
+    m = LANG_RE.match((text or "").strip())
+    return m.group(1).lower() if m else None
+
+
+stats = {"jobs": 0, "seconds": 0.0, "chars": 0, "users": {}}
+
+
+def bump_stats(uid, dur, chars):
+    stats["jobs"] += 1
+    stats["seconds"] += dur
+    stats["chars"] += chars
+    stats["users"].setdefault(str(uid), {"jobs": 0})["jobs"] += 1
+
+
+def stat_text() -> str:
+    return (
+        f"📊 Статистика\n"
+        f"• Расшифровок: {stats['jobs']}\n"
+        f"• Аудио всего: {stats['seconds'] / 60:.1f} мин\n"
+        f"• Символов текста: {stats['chars']}"
+    )
+
+
+def convert_to_wav(src: Path, dst: Path) -> None:
+    import subprocess
+    cmd = [FFMPEG, "-y", "-i", str(src), "-ac", "1", "-ar", "16000", "-f", "wav", str(dst)]
+    proc = subprocess.run(cmd, capture_output=True, timeout=600)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg: {proc.stderr.decode('utf-8', 'ignore')[-300:]}")
+
+
+async def download_tg_file(file_id: str, dest: Path):
+    f = await tg("getFile", {"file_id": file_id})
+    if not f or not f.get("file_path"):
+        raise RuntimeError("не удалось получить путь файла у Telegram")
+    url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{f['file_path']}"
+    async with _session.get(url, timeout=DL_TIMEOUT) as r:
+        if r.status != 200:
+            raise RuntimeError(f"скачивание: HTTP {r.status}")
+        dest.write_bytes(await r.read())
+
+
+async def do_job(msg: dict):
+    chat_id = msg["chat"]["id"]
+    uid = msg.get("from", {}).get("id", chat_id)
+    mid = msg["message_id"]
+    kind, media = pick_media(msg)
+    if media is None:
+        await send(chat_id, "Пришли голосовое, аудио- или видеофайл — расшифрую 🎙", reply_to=mid)
+        return
+    dur = float(media.get("duration", 0))
+    size = int(media.get("file_size", 0))
+    if dur < 1:
+        await send(chat_id, "Слишком короткая запись — нечего расшифровывать.", reply_to=mid)
+        return
+    if size > MAX_FILE_MB * 1024 * 1024:
+        await send(chat_id, f"Файл больше {MAX_FILE_MB} МБ — Telegram не даёт ботам его скачать. "
+                            "Разрежь его или пришли меньшую часть.", reply_to=mid)
+        return
+
+    status = await send(chat_id, f"{KIND[kind]}: {fmt_time(dur)} — взял в работу ⏳", reply_to=mid)
+    status_id = status.get("message_id") if status else None
+    t0 = time.time()
+
+    with tempfile.TemporaryDirectory(prefix="trb_") as td:
+        tmp = Path(td)
+        raw = tmp / f"src_{mid}"
+        wav = tmp / "audio.wav"
         try:
-            await do_job(task)
+            await download_tg_file(media["file_id"], raw)
+            await asyncio.get_event_loop().run_in_executor(None, convert_to_wav, raw, wav)
+        except Exception as e:
+            log.exception("prepare failed")
+            await send(chat_id, f"Не смог подготовить аудио: {e}", reply_to=mid)
+            return
+
+        try:
+            model = load_model()
+            loop = asyncio.get_event_loop()
+            segments_iter, info = await loop.run_in_executor(
+                None,
+                lambda: model.transcribe(str(wav), language=LANG_DEFAULT, vad_filter=True, beam_size=1),
+            )
+            segs = list(segments_iter)
+        except Exception as e:
+            log.exception("transcribe failed")
+            await send(chat_id, f"Ошибка расшифровки: {e}", reply_to=mid)
+            return
+
+    text = "\n".join(s.text.strip() for s in segs if s.text.strip())
+    if not text:
+        await send(chat_id, "Речи не нашёл 🤷", reply_to=mid)
+        return
+
+    took = time.time() - t0
+    bump_stats(uid, dur, len(text))
+
+    if dur > 90:
+        lines, prev_min = [], -1
+        for s in segs:
+            if int(s.start) // 60 != prev_min or not lines:
+                lines.append(f"[{fmt_time(s.start)}]")
+                prev_min = int(s.start) // 60
+            lines.append(s.text.strip())
+        body = "\n".join(lines)
+        head = f"🎙 {KIND[kind]} · {fmt_time(dur)}\n🌐 {info.language or '?'} · ⏱ {took:.0f} с\n\n"
+    else:
+        body = text
+        head = f"🎙 {KIND[kind]} · {fmt_time(dur)} · ⏱ {took:.0f} с\n\n"
+
+    full = head + body
+    parts = split_text(full)
+    for p in parts:
+        await send(chat_id, p)
+    if len(parts) > 1:
+        await tg_upload_file("sendDocument", "document", f"transcript_{mid}.txt",
+                             full.encode("utf-8"), caption="Полная расшифровка")
+    if status_id:
+        await tg("deleteMessage", {"chat_id": chat_id, "message_id": status_id})
+
+
+async def worker():
+    while True:
+        msg = await queue.get()
+        try:
+            await do_job(msg)
         except Exception:
-            log.exception("Ошибка задачи")
-            try:
-                await send_message(task["chat_id"], "⚠️ Не смог расшифровать этот файл. Попробуй другой формат или короче запись.")
-            except Exception:
-                pass
+            log.exception("job failed")
         finally:
             queue.task_done()
 
 
-async def do_job(task: dict) -> None:
-    chat_id, user_id = task["chat_id"], task["user_id"]
-    lang = task["lang"]
-    tmpdir = Path(tempfile.mkdtemp(prefix="transcribe_"))
-    wav = tmpdir / "audio.wav"
-    t0 = time.monotonic()
-    try:
-        await download_file(task["file_id"], tmpdir / "src")
-        # конвертация в моно 16к wav
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-y", "-i", str(tmpdir / "src"),
-            "-ac", "1", "-ar", "16000", str(wav),
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-        )
-        _, err = await proc.communicate()
-        if proc.returncode != 0:
-            raise RuntimeError(f"ffmpeg: {err.decode(errors='ignore')[:300]}")
-        import wave  # noqa: PLC0415
-
-        with wave.open(str(wav), "rb") as w:
-            dur = w.getnframes() / w.getframerate()
-        if dur < 1:
-            await send_message(chat_id, "Файл короче секунды — расшифровывать нечего.")
-            return
-        if dur > MAX_DUR_SEC:
-            await send_message(chat_id, f"Запись длиннее {MAX_DUR_SEC // 60} мин — пока не потяну. Обрежь и пришли снова.")
-            return
-        await send_message(chat_id, f"⏳ Расшифровываю ~{fmt_time(dur)} аудио, это займёт немного времени…")
-        text, dur_str = await asyncio.to_thread(run_transcribe, str(wav), lang)
-        work = time.monotonic() - t0
-        header = f"🎙 {dur_str} аудио → текст ({task['kind']}):\n\n"
-        full = header + text
-        await send_message(chat_id, full)
-        if len(full) > 3800:
-            txt_file = tmpdir / "transcript.txt"
-            txt_file.write_text(full, encoding="utf-8")
-            await send_document(chat_id, txt_file)
-        db_exec(
-            "INSERT INTO jobs (user_id, kind, duration, work_time, ts) VALUES (?,?,?,?,?)",
-            (user_id, task["kind"], dur, work, int(time.time())),
-        )
-    finally:
-        import shutil  # noqa: PLC0415
-
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-
-# ---------- веб-сервер ----------
-async def handle_update(update: dict) -> None:
-    msg = update.get("message") or update.get("edited_message")
-    if not msg:
-        return
+async def handle_message(msg: dict):
     chat_id = msg["chat"]["id"]
-    user_id = msg.get("from", {}).get("id", 0)
-    text = (msg.get("text") or "").strip()
+    text = (msg.get("text") or msg.get("caption") or "").strip()
+    kind, media = pick_media(msg)
 
     if text.startswith("/start"):
-        await send_message(chat_id, HELP)
+        await send(chat_id, (
+            "Привет! Я расшифровываю голосовые, аудио и видео в текст 🔤\n\n"
+            "• Просто пришли голосовое или файл — верну текст\n"
+            "• /lang ru — закрепить язык (ru, en, uk, de…), /lang auto — автоопределение\n"
+            "• /stats — статистика\n\n"
+            "Всё считается на сервере, аудио никуда не отправляется."
+        ))
         return
     if text.startswith("/lang"):
-        arg = text[5:].strip().lower()
-        if arg in LANGS:
-            set_user_lang(user_id, arg)
-            name = "автоопределение" if arg == "auto" else arg
-            await send_message(chat_id, f"Язык расшифровки: {name}.")
+        parts_cmd = text.split(maxsplit=1)
+        arg = parts_cmd[1] if len(parts_cmd) > 1 else ""
+        global LANG_DEFAULT
+        if arg.lower() in ("auto", "авто", ""):
+            LANG_DEFAULT = None
+            await send(chat_id, "Язык: автоопределение 🌍")
+        elif re.fullmatch(r"[a-z]{2,3}", arg.lower()):
+            LANG_DEFAULT = arg.lower()
+            await send(chat_id, f"Язык закреплён: {LANG_DEFAULT}")
         else:
-            await send_message(chat_id, "Языки: " + ", ".join(sorted(LANGS)) + "\nПример: /lang ru")
+            await send(chat_id, "Формат: /lang ru или /lang auto")
         return
     if text.startswith("/stats"):
-        row = db_one("SELECT COUNT(*), COALESCE(SUM(duration),0) FROM jobs WHERE user_id=?", (user_id,))
-        cnt, mins = row[0], row[1] / 60
-        await send_message(chat_id, f"📊 Твои расшифровки: {cnt}, всего {mins:.1f} мин аудио.")
-        return
-    if text:
-        await send_message(chat_id, HELP)
+        await send(chat_id, stat_text())
         return
 
-    # медиа
-    kind, file_id = None, None
-    if "voice" in msg:
-        kind, file_id = "голосовое", msg["voice"]["file_id"]
-        dur = msg["voice"].get("duration", 0)
-    elif "video_note" in msg:
-        kind, file_id = "кружок", msg["video_note"]["file_id"]
-        dur = msg["video_note"].get("duration", 0)
-    elif "audio" in msg:
-        kind, file_id = "аудио", msg["audio"]["file_id"]
-        dur = msg["audio"].get("duration", 0)
-    elif "video" in msg:
-        kind, file_id = "видео", msg["video"]["file_id"]
-        dur = msg["video"].get("duration", 0)
-    elif "document" in msg:
-        d = msg["document"]
-        if (d.get("mime_type") or "").startswith(("audio/", "video/")):
-            kind, file_id, dur = "файл", d["file_id"], d.get("duration", 0) or 0
-        else:
-            await send_message(chat_id, "Это не аудио/видео — пришли голосовое, кружок, аудио или видео.")
-            return
-    if not file_id:
+    if media is None:
+        await send(chat_id, "Пришли голосовое, аудио или видео — расшифрую 🎙")
         return
-    if dur and dur > MAX_DUR_SEC:
-        await send_message(chat_id, f"Запись длиннее {MAX_DUR_SEC // 60} мин — пока не потяну.")
+
+    if queue.qsize() >= MAX_QUEUE:
+        await send(chat_id, f"Очередь заполнена ({queue.qsize()}/{MAX_QUEUE}) — попробуй чуть позже.")
         return
-    if queue.qsize() >= queue.maxsize:
-        await send_message(chat_id, "⚠️ Очередь заполнена, попробуй через пару минут.")
-        return
-    await send_chat_action(chat_id, "typing")
-    task = {"chat_id": chat_id, "user_id": user_id, "kind": kind,
-            "file_id": file_id, "lang": user_lang(user_id)}
-    await queue.put(task)
-    pos = queue.qsize()
-    if pos > 1:
-        await send_message(chat_id, f"Встал в очередь ({pos - 1} перед тобой), скоро возьмусь.")
+    if queue.qsize() > 0:
+        await send(chat_id, f"Встал в очередь (перед тобой {queue.qsize()}). ⏳")
+    await queue.put(msg)
 
 
-async def webhook_handler(request: aiohttp.web.Request) -> aiohttp.web.Response:
-    # Принимаем ЛЮБОЙ путь с секретом: и /webhook, и /webhook/webhook —
-    # чтобы расхождение адреса вебхука и маршрута больше никогда не давало 404.
-    token_part = request.path.strip("/").split("/")[-1]
-    if token_part != SECRET:
-        return aiohttp.web.Response(status=404, text="not found")
+async def process_update(update: dict):
+    msg = update.get("message") or update.get("edited_message")
+    if not msg:
+        cb = update.get("callback_query")
+        if cb:
+            await tg("answerCallbackQuery", {"callback_query_id": cb["id"]})
+        return
+    try:
+        await handle_message(msg)
+    except Exception:
+        log.exception("handle_message failed")
+        try:
+            await send(msg["chat"]["id"], "Что-то пошло не так — попробуй ещё раз.")
+        except Exception:
+            pass
+
+
+async def webhook_handler(request: web.Request) -> web.Response:
+    if not request.path.rstrip("/").endswith(WHISPER_SECRET):
+        return web.Response(status=404, text="not found")
     try:
         update = await request.json()
     except Exception:
-        return aiohttp.web.Response(status=400)
-    asyncio.create_task(safe_handle(update))
-    return aiohttp.web.Response(text="OK")
+        return web.Response(status=400, text="bad json")
+    asyncio.get_event_loop().create_task(process_update(update))
+    return web.Response(status=200, text="OK")
 
 
-async def safe_handle(update: dict) -> None:
-    try:
-        await handle_update(update)
-    except Exception:
-        log.exception("Ошибка обработки апдейта")
+async def health_handler(request: web.Request) -> web.Response:
+    return web.Response(status=200, text="ok")
 
 
-async def health(request: aiohttp.web.Request) -> aiohttp.web.Response:
-    return aiohttp.web.Response(text="OK")
+def make_app() -> web.Application:
+    app = web.Application()
+    app.router.add_route("POST", f"/{{tail:{re.escape(WHISPER_SECRET)}}}", webhook_handler)
+    app.router.add_route("POST", f"/webhook/{{tail:{re.escape(WHISPER_SECRET)}}}", webhook_handler)
+    app.router.add_route("GET", "/health", health_handler)
+    app.router.add_route("GET", "/", health_handler)
+    return app
 
 
-async def main() -> None:
-    global session
-    if not TOKEN:
-        raise SystemExit("BOT_TOKEN не задан! Добавь переменную окружения BOT_TOKEN в панели Bothost.")
+async def polling():
+    offset = 0
+    log.info("Вебхук не задан — включаю long polling")
+    while True:
+        try:
+            async with _session.get(f"{API}/getUpdates", params={"timeout": 30, "offset": offset},
+                                    timeout=ClientTimeout(total=60)) as r:
+                data = await r.json(content_type=None)
+            if not data.get("ok"):
+                await asyncio.sleep(3)
+                continue
+            for upd in data.get("result", []):
+                offset = upd["update_id"] + 1
+                await process_update(upd)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("polling error")
+            await asyncio.sleep(3)
 
-    session = aiohttp.ClientSession()
+
+async def main():
+    if not BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN не задан (переменные окружения или .env)")
+
     me = await tg("getMe")
-    username = me["result"]["username"]
-    log.info("Бот @%s запущен", username)
+    if not me:
+        raise SystemExit("Telegram API недоступен или токен неверный")
+    log.info("Бот @%s запущен", me["username"])
 
-    base = os.getenv("BASE_WEBHOOK_URL", "").rstrip("/")
-    webhook_url = f"{base}/{SECRET}" if base else ""
-    if webhook_url:
-        # сначала дропаем старый, затем ставим точный адрес на наш маршрут
-        await tg("deleteWebhook", {"drop_pending_updates": False})
-        ok = await tg("setWebhook", {"url": webhook_url,
-                                     "allowed_updates": ["message", "edited_message"],
-                                     "secret_token": SECRET[:64] if len(SECRET) >= 8 else None,
-                                     "max_connections": 20})
-        log.info("Вебхук: %s", webhook_url if ok.get("ok") else ok.get("description"))
-    else:
-        # Bothost требует вебхук — если переменной нет, строим из известного шаблона
-        log.warning("BASE_WEBHOOK_URL не задан — вебхук не ставится, работаю по логам панели")
-        # как fallback попробуем bothost-шаблон, если он известен
-        bothost_tpl = os.getenv("BOT_HOST_URL") or ""
-        if bothost_tpl:
-            webhook_url = f"{bothost_tpl.rstrip('/')}/{SECRET}"
-            await tg("setWebhook", {"url": webhook_url})
-            log.info("Вебхук (fallback): %s", webhook_url)
-
-    app = aiohttp.web.Application()
-    # регистрируем и точный путь, и вариант с суффиксом — 404 больше не будет
-    app.router.add_get("/health", health)
-    app.router.add_post("/webhook", webhook_handler)
-    app.router.add_post("/webhook/{tail:.*}", webhook_handler)
-    app.router.add_post("/{secret}", webhook_handler)
-
-    for _ in range(2):
-        asyncio.create_task(worker())
-
-    runner = aiohttp.web.AppRunner(app)
+    app = make_app()
+    runner = web.AppRunner(app)
     await runner.setup()
-    site = aiohttp.web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8080")))
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    log.info("Веб-сервер слушает порт %s", os.getenv("PORT", "8080"))
+    log.info("Веб-сервер слушает порт %s", PORT)
 
-    await asyncio.Event().wait()
+    asyncio.get_event_loop().create_task(worker())
+
+    if WEBHOOK_URL:
+        hook = f"{WEBHOOK_URL}/webhook/{WHISPER_SECRET}"
+        await tg("deleteWebhook", {"drop_pending_updates": False})
+        res = await tg("setWebhook", {"url": hook,
+                                      "allowed_updates": ["message", "edited_message", "callback_query"]})
+        log.info("Вебхук: %s", hook if res else "не удалось установить — перехожу на long polling")
+        if not res:
+            asyncio.get_event_loop().create_task(polling())
+    else:
+        await tg("deleteWebhook", {"drop_pending_updates": False})
+        asyncio.get_event_loop().create_task(polling())
+
+    while True:
+        await asyncio.sleep(3600)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        log.info("Остановлен")
