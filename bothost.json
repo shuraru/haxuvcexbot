@@ -1,5 +1,3 @@
 {
-  "main": "main.py",
-  "language": "python",
-  "python_version": "3.11"
+  "entrypoint": "main.py"
 }
