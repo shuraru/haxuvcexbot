@@ -1,4 +1,4 @@
 aiohttp>=3.9
-faster-whisper>=1.0
-python-dotenv
+yt-dlp>=2024.12.13
 imageio-ffmpeg
+python-dotenv
