@@ -19,6 +19,7 @@ import uuid
 from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, web
+import aiohttp
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -545,7 +546,7 @@ async def upload_file(chat_id, path):
     data = {"chat_id": str(chat_id)}
     if kind == "video":
         data["supports_streaming"] = "true"
-    form = web.FormData()
+    fd = aiohttp.FormData()
     for k, v in data.items():
         form.add_field(k, v)
     with open(path, "rb") as f:
@@ -554,7 +555,7 @@ async def upload_file(chat_id, path):
             resp = await r.json(content_type=None)
     if not (isinstance(resp, dict) and resp.get("ok")):
         # запасной путь — документом
-        form2 = web.FormData()
+        fd = aiohttp.FormData()
         form2.add_field("chat_id", str(chat_id))
         with open(path, "rb") as f2:
             form2.add_field("document", f2, filename=path.name)
