@@ -1,47 +1,35 @@
-# dl-bot — скачивание TikTok
+# Транскрибатор для Bothost
 
-Telegram-бот для скачивания видео и аудио с TikTok. Серверная сборка:
-systemd или Docker, вебхук или long polling.
+Голосовые, аудио и видео из Telegram -> текст. Всё считается на сервере.
 
-## Быстрый старт (systemd)
+## Установка
 
-    sudo apt install -y python3-pip ffmpeg
-    sudo useradd -r -s /usr/sbin/nologin videobot
-    sudo mkdir -p /opt/videobot && sudo chown videobot /opt/videobot
-    # положи video_bot.py, requirements.txt, .env в /opt/videobot
-    sudo -u videobot pip3 install -r /opt/videobot/requirements.txt
-    sudo cp videobot.service /etc/systemd/system/
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now videobot
-    journalctl -u videobot -f          # лог
+1. В профиле Bothost включи «Загрузка бота из архива» (нужен тариф Базовый или выше).
+2. Загрузите ZIP из этого архива в дашборде: «Мои боты» -> «Загрузить из архива».
+3. В настройках укажите: название — любое, главный файл — `main.py` (или оставьте пусто, найдётся сам).
+4. В переменные окружения добавьте `BOT_TOKEN` (токен от @BotFather). Если Bothost сам передаёт BOT_TOKEN — не дублируйте.
+5. Деплой. Логи — там же в панели.
 
-## Docker
+## Модель и тариф
 
-    docker build -t dlbot .
-    docker run -d --name dlbot --env-file .env -p 8080:8080 dlbot
-    docker logs -f dlbot
+| WHISPER_MODEL | Размер на диске | RAM при работе | Кому подходит |
+|---|---|---|---|
+| tiny | ~75 МБ | ~250 МБ | Starter (256 МБ) — черновое качество |
+| base | ~145 МБ | ~450 МБ | Базовый (1 ГБ) — разумный дефолт |
+| small | ~500 МБ | ~900 МБ | Pro (2 ГБ) — заметно точнее |
 
-yt-dlp и ffmpeg уже вшиты в образ.
+Первый запуск качает модель с Hugging Face в `/app/data/models` — это постоянное
+хранилище, при рестарте перекачки нет.
 
-## Настройка (.env)
+## Ограничения
 
-Минимум — MAIN_BOT_TOKEN. Остальное опционально:
+- Telegram Bot API не отдаёт боту файлы больше 20 МБ (getFile). Большие — отклоняются.
+- Нет Dockerfile — Bothost собирает контейнер сам по requirements.txt.
+- Точка входа main.py описана в bothost.json.
 
-- WEBHOOK_URL — только HTTPS, иначе оставь пустым (бот сам перейдёт на polling)
-- PUBLIC_URL — включает прямые ссылки на файлы на 24 часа
-- COOKIES_FILE — cookies TikTok в формате Netscape (если просит логин)
-- DOWNLOADS_PER_HOUR, MAX_CACHE_MB — защита от разгула
+## Локальный запуск
 
-## Команды
-
-- /start, /help — справка
-- /stats — статистика
-
-## Фишки
-
-- ссылка 1:20-2:05 — вырезать фрагмент
-- ссылка #3 или #3-5 — позиция в плейлисте
-- до 5 ссылок одним сообщением
-- аудио: MP3 320/192/128 (через ffmpeg) или m4a без него
-- кнопки качества строятся из реальных форматов, недоступное качество — ошибка
-- повторное нажатие кнопки игнорируется
+```
+pip install -r requirements.txt
+BOT_TOKEN=... python main.py
+```
