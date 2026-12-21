@@ -141,7 +141,7 @@ L = {
         "cancelled": "Скачивание отменено.",
         "nothing_to_cancel": "Сейчас ничего не качается.",
         "stats": "Скачано всего: {n}\nЛимит в час: {used}/{max}",
-        "only_start": "Работает команда /start и ссылки на видео.",
+        "only_start": "Работают команды /start, /lang, /stats, /cancel и ссылки на видео.",
         "err_report": "Ошибка у пользователя {user}: {err}",
     },
     "en": {
@@ -351,7 +351,6 @@ def build_format_menu(info):
         else:
             selector = str(f["format_id"])
         mb = round(size / (1024 * 1024)) if size else 0
-        note = "🔊 " + ("+" if not combined else "")  # placeholders replaced below
         label = f"{h}p · {mb} МБ · {'со звуком' if combined else 'без звука — склею'}"
         menu.append({"label": label, "selector": selector, "direct_url": f.get("url") or "", "mb": mb})
     return menu[:8]
@@ -539,30 +538,29 @@ async def run_download(job, selector=None, audio=None):
         shutil.rmtree(TMP_DIR / job["id"], ignore_errors=True)
 
 async def upload_file(chat_id, path):
+    path = Path(path)
     s = await _get_session()
     kind = "audio" if path.suffix.lower() in (".mp3", ".m4a", ".opus") else "video"
     method = "sendAudio" if kind == "audio" else "sendVideo"
     field = "audio" if kind == "audio" else "video"
-    data = {"chat_id": str(chat_id)}
-    if kind == "video":
-        data["supports_streaming"] = "true"
-    fd = aiohttp.FormData()
-    for k, v in data.items():
-        form.add_field(k, v)
-    with open(path, "rb") as f:
-        form.add_field(field, f, filename=path.name)
-        async with s.post(f"{API}/{method}", data=form) as r:
-            resp = await r.json(content_type=None)
-    if not (isinstance(resp, dict) and resp.get("ok")):
-        # запасной путь — документом
+
+    async def _post(method_name, field_name):
         fd = aiohttp.FormData()
-        form2.add_field("chat_id", str(chat_id))
-        with open(path, "rb") as f2:
-            form2.add_field("document", f2, filename=path.name)
-            async with s.post(f"{API}/sendDocument", data=form2) as r2:
-                resp2 = await r2.json(content_type=None)
-        if not (isinstance(resp2, dict) and resp2.get("ok")):
-            raise RuntimeError(f"не удалось отправить файл: {resp2}")
+        fd.add_field("chat_id", str(chat_id))
+        if method_name == "sendVideo":
+            fd.add_field("supports_streaming", "true")
+        with open(path, "rb") as f:
+            fd.add_field(field_name, f, filename=path.name)
+            async with s.post(f"{API}/{method_name}", data=fd) as r:
+                return await r.json(content_type=None)
+
+    resp = await _post(method, field)
+    if isinstance(resp, dict) and resp.get("ok"):
+        return
+    # запасной путь — отправка документом
+    resp2 = await _post("sendDocument", "document")
+    if not (isinstance(resp2, dict) and resp2.get("ok")):
+        raise RuntimeError(f"не удалось отправить файл: {resp2}")
 
 async def handle_callback(cb):
     data = cb.get("data") or ""
@@ -583,7 +581,6 @@ async def handle_callback(cb):
     await answer_callback(cb["id"])
     job["status_msg"] = message_id
     if data.startswith("fmt:"):
-        menu = job.get("menu") or []
         try:
             idx = int(arg)
             sel = job["menu_cached"][idx]["selector"]
