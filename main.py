@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-dlbot — скачивание видео из TikTok / YouTube / Instagram
-Точка входа для Bothost (запускается автоматически).
-Без Docker: сервер сам ставит пакеты из requirements.txt.
-
-При /start бот предлагает выбрать язык интерфейса (RU/EN),
-по ссылке показывает только реально доступные качества,
-умеет скачивать аудио (MP3 320/192, M4A).
+dlbot — бот для скачивания видео и аудио с TikTok / YouTube / Instagram.
+Запуск на Bothost: точка входа main.py, Docker не требуется.
+Зависимости ставятся автоматически из requirements.txt.
 """
 
 import asyncio
@@ -17,535 +13,686 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
 
-from aiohttp import web
-import aiohttp
+from aiohttp import ClientSession, ClientTimeout, web
 from dotenv import load_dotenv
 
-# ---------------------------------------------------------------- config
+load_dotenv()
 
-load_dotenv()  # локально подхватит .env; на Bothost переменные приходят из панели
+# ---------------------------------------------------------------- конфиг
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
-MAX_PER_HOUR = int(os.getenv("MAX_PER_HOUR", "10"))
-MAX_DURATION = int(os.getenv("MAX_DURATION", "7200"))  # сек
-DATA_DIR = Path(os.getenv("DATA_DIR", os.getcwd()))
+def _clean(value):
+    v = (value or "").strip().strip('"').strip("'").strip("`")
+    return v.strip()
+
+BOT_TOKEN = _clean(os.getenv("BOT_TOKEN", ""))
+ADMIN_IDS = {int(x) for x in re.findall(r"\d+", _clean(os.getenv("ADMIN_IDS", "")))}
+MAX_PER_HOUR = int(_clean(os.getenv("MAX_PER_HOUR", "")) or 10)
+MAX_DURATION = int(_clean(os.getenv("MAX_DURATION", "")) or 7200)
+PORT = int(_clean(os.getenv("PORT", "")) or 8080)
+
+DATA_DIR = Path(_clean(os.getenv("DATA_DIR", "")) or "/app/data")
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 TMP_DIR = DATA_DIR / "tmp"
-LOG = logging.getLogger("dlbot")
+TMP_DIR.mkdir(parents=True, exist_ok=True)
+DB_FILE = DATA_DIR / "db.json"
 
-if not BOT_TOKEN:
-    raise SystemExit("BOT_TOKEN не задан: укажите переменную окружения BOT_TOKEN в панели Bothost")
+BASE_URL = ""
+for key in ("WEBHOOK_URL", "PUBLIC_URL", "BASE_URL", "BOT_URL", "APP_URL"):
+    val = _clean(os.getenv(key, ""))
+    if val:
+        BASE_URL = val.rstrip("/")
+        break
 
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
-WEBHOOK_PATH = "webhook"
-
-DOMAIN_RE = re.compile(
-    r"https?://(?:www\.|m\.|vm\.|vt\.)?"
-    r"(youtube\.com|youtu\.be|tiktok\.com|instagram\.com|instagr\.am)"
-    r"/\S+", re.I
-)
 
 # ---------------------------------------------------------------- ffmpeg
 
-def find_ffmpeg() -> str | None:
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
+FFMPEG = None
+try:
+    import imageio_ffmpeg
+    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:
+    FFMPEG = shutil.which("ffmpeg")
+
+# ---------------------------------------------------------------- логи
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("dlbot")
+
+def mask_token(token):
+    """Маска токена для лога: видно, что он пришёл и как выглядит, но не сам токен."""
+    if not token:
+        return "НЕ ЗАДАН (пустой)"
+    parts = token.split(":", 1)
+    if len(parts) == 2 and parts[0].isdigit() and len(parts[1]) >= 20:
+        tail = parts[1]
+        return f"{parts[0]}:{tail[:3]}...{tail[-2:]} (длина {len(token)})"
+    return f"НЕПОХОЖ НА ТОКЕН: {token[:12]}... (длина {len(token)})"
+
+# ---------------------------------------------------------------- база
+
+def db_load():
     try:
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        return json.loads(DB_FILE.read_text(encoding="utf-8"))
     except Exception:
-        return None
+        return {}
 
-FFMPEG = find_ffmpeg()
+def db_save(db):
+    try:
+        DB_FILE.write_text(json.dumps(db, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as e:
+        log.error(f"Не удалось сохранить базу: {e}")
 
-# ---------------------------------------------------------------- языки
+DB = db_load()
 
-LANGS = {
+def get_lang(chat_id):
+    return (DB.get("chats", {}).get(str(chat_id), {}) or {}).get("lang", "ru")
+
+def set_lang(chat_id, lang):
+    DB.setdefault("chats", {}).setdefault(str(chat_id), {})["lang"] = lang
+    db_save(DB)
+
+def check_limit(chat_id):
+    now = time.time()
+    history = DB.setdefault("rate", {}).setdefault(str(chat_id), [])
+    history[:] = [t for t in history if now - t < 3600]
+    if len(history) >= MAX_PER_HOUR:
+        return False
+    history.append(now)
+    db_save(DB)
+    return True
+
+def bump_stats(chat_id):
+    DB["stats"] = DB.get("stats", 0) + 1
+    db_save(DB)
+
+# ---------------------------------------------------------------- i18n
+
+L = {
     "ru": {
-        "choose": "Выбери язык интерфейса:",
-        "chosen": "Язык: русский. Кидай ссылку на видео — покажу доступные качества.",
-        "only_links": "Пришли ссылку на YouTube, TikTok или Instagram.",
-        "quality": "Доступные качества:",
+        "choose_lang": "Выбери язык интерфейса / Choose interface language:",
+        "lang_set": "Язык: русский 🇷🇺",
+        "welcome": "Привет! Кидай ссылки на видео с TikTok, YouTube или Instagram — до 5 за раз.\n\n"
+                   "• Выберу качество из доступных\n• Скачаю аудио (MP3 / M4A)\n• Фрагмент: напиши после ссылки, например 1:20-2:05\n• Плейлист: #3 или #3-5 после ссылки",
+        "bad_link": "Не нашёл ни одной поддерживаемой ссылки (TikTok / YouTube / Instagram).",
+        "too_many": "Максимум 5 ссылок за раз — лишние отброшены.",
+        "limit": f"Лимит: {MAX_PER_HOUR} скачиваний в час. Подожди немного.",
+        "getting_info": "Смотрю видео…",
+        "too_long": f"Видео длиннее {MAX_DURATION // 60} мин — не потяну.",
+        "formats": "Доступные качества:",
+        "audio_section": "Аудио:",
         "with_sound": "со звуком",
-        "video_only": "без звука (соединю)",
-        "processing": "⏳ Скачиваю…",
-        "downloading": "📥 Загружаю {pct}% ({speed})",
-        "uploading": "📤 Отправляю файл…",
-        "too_big": "❌ Файл больше 50 МБ — Telegram не пропустит. Попробуй качество ниже.",
-        "too_long": "❌ Видео длиннее {n} минут — не потяну.",
-        "no_formats": "❌ Не нашёл доступных форматов для этой ссылки.",
-        "failed": "❌ Не получилось скачать. Проверь ссылку и попробуй ещё раз.",
-        "limit": "⏳ Лимит {n} скачиваний в час. Попробуй позже.",
-        "cancelled": "Отменено.",
-        "help": (
-            "Что я умею:\n"
-            "— видео из YouTube, TikTok, Instagram в любом доступном качестве\n"
-            "— аудио в MP3 320/192 или M4A\n"
-            "— список качеств строю по самому видео: показываю только то, что реально можно скачать\n\n"
-            "Просто пришли ссылку. Язык меняется командой /lang."
-        ),
-        "stats": "Скачано за час: {n}/{limit}. Всего: {total}.",
+        "no_sound": "без звука — склею",
+        "frag_note": "Фрагмент: {frag}",
+        "playlist_note": "Плейлист: №{n}",
+        "downloading": "Скачиваю… {pct}",
+        "done": "Готово! Файл: {name} ({size} МБ)",
+        "too_big": "Файл больше 50 МБ — Telegram не пропустит. Вот прямая ссылка на источник:\n{url}",
+        "failed": "Не получилось скачать: {err}",
+        "cancelled": "Скачивание отменено.",
+        "nothing_to_cancel": "Сейчас ничего не качается.",
+        "stats": "Скачано всего: {n}\nЛимит в час: {used}/{max}",
+        "only_start": "Работает команда /start и ссылки на видео.",
+        "err_report": "Ошибка у пользователя {user}: {err}",
     },
     "en": {
-        "choose": "Choose interface language:",
-        "chosen": "Language: English. Send a video link and I'll show available qualities.",
-        "only_links": "Send a YouTube, TikTok or Instagram link.",
-        "quality": "Available qualities:",
+        "choose_lang": "Выбери язык интерфейса / Choose interface language:",
+        "lang_set": "Language: English 🇬🇧",
+        "welcome": "Hi! Send links to TikTok, YouTube or Instagram videos — up to 5 at once.\n\n"
+                   "• I'll pick from available qualities\n• Audio download (MP3 / M4A)\n• Fragment: add e.g. 1:20-2:05 after the link\n• Playlist: #3 or #3-5 after the link",
+        "bad_link": "No supported links found (TikTok / YouTube / Instagram).",
+        "too_many": "Max 5 links per message — extras dropped.",
+        "limit": f"Limit: {MAX_PER_HOUR} downloads per hour. Please wait.",
+        "getting_info": "Checking video…",
+        "too_long": f"Video is longer than {MAX_DURATION // 60} min — too big for me.",
+        "formats": "Available qualities:",
+        "audio_section": "Audio:",
         "with_sound": "with sound",
-        "video_only": "no sound (I'll merge)",
-        "processing": "⏳ Downloading…",
-        "downloading": "📥 Downloading {pct}% ({speed})",
-        "uploading": "📤 Uploading file…",
-        "too_big": "❌ File exceeds 50 MB — Telegram won't accept it. Try a lower quality.",
-        "too_long": "❌ Video is longer than {n} minutes — can't handle it.",
-        "no_formats": "❌ No downloadable formats found for this link.",
-        "failed": "❌ Download failed. Check the link and try again.",
-        "limit": "⏳ Limit of {n} downloads per hour. Try again later.",
-        "cancelled": "Cancelled.",
-        "help": (
-            "What I do:\n"
-            "— videos from YouTube, TikTok, Instagram in any available quality\n"
-            "— audio as MP3 320/192 or M4A\n"
-            "— the quality list is built from the actual video: only what can really be downloaded\n\n"
-            "Just send a link. Change language with /lang."
-        ),
-        "stats": "Downloads this hour: {n}/{limit}. Total: {total}.",
+        "no_sound": "no sound — I'll merge",
+        "frag_note": "Fragment: {frag}",
+        "playlist_note": "Playlist: #{n}",
+        "downloading": "Downloading… {pct}",
+        "done": "Done! File: {name} ({size} MB)",
+        "too_big": "File is over 50 MB — Telegram won't take it. Direct source link:\n{url}",
+        "failed": "Download failed: {err}",
+        "cancelled": "Download cancelled.",
+        "nothing_to_cancel": "Nothing is downloading right now.",
+        "stats": "Total downloads: {n}\nHourly limit: {used}/{max}",
+        "only_start": "Commands: /start, /lang, /stats, /cancel — plus video links.",
+        "err_report": "Error for user {user}: {err}",
     },
 }
 
-def t(lang: str, key: str, **kw) -> str:
-    return LANGS.get(lang, LANGS["ru"])[key].format(**kw)
-
-# ---------------------------------------------------------------- хранилище
-
-_db_lock = asyncio.Lock()
-
-async def load_db() -> dict:
-    async with _db_lock:
-        p = DATA_DIR / "db.json"
-        if p.exists():
-            try:
-                return json.loads(p.read_text("utf-8"))
-            except Exception:
-                return {}
-        return {}
-
-async def save_db(db: dict) -> None:
-    async with _db_lock:
-        (DATA_DIR / "db.json").write_text(json.dumps(db), "utf-8")
+def t(chat_id, key, **kw):
+    text = L[get_lang(chat_id)].get(key) or L["ru"].get(key) or key
+    return text.format(**kw) if kw else text
 
 # ---------------------------------------------------------------- TG API
 
-_session: aiohttp.ClientSession | None = None
+_session = None
 
-async def _get_session() -> aiohttp.ClientSession:
+async def _get_session():
     global _session
     if _session is None or _session.closed:
-        _session = aiohttp.ClientSession()
+        _session = ClientSession(timeout=ClientTimeout(total=180))
     return _session
 
-async def tg(method: str, payload: dict | None = None) -> dict:
+async def tg(method, payload=None):
+    body = payload or {}
     s = await _get_session()
-    body = {} if payload is None else payload
-    async with s.post(f"{API}/{method}", json=body) as r:
-        data = await r.json()
-        if not data.get("ok"):
-            LOG.error("TG API %s error: %s", method, data)
-        return data
+    for attempt in range(3):
+        try:
+            async with s.post(f"{API}/{method}", json=body) as r:
+                data = await r.json(content_type=None)
+                if not isinstance(data, dict):
+                    data = {"ok": False, "error_code": -1, "description": "bad response"}
+                if data.get("ok") or data.get("error_code") != 429:
+                    return data
+                wait = (data.get("parameters") or {}).get("retry_after", 3)
+                await asyncio.sleep(wait)
+        except Exception as e:
+            if attempt == 2:
+                return {"ok": False, "error_code": -1, "description": str(e)}
+            await asyncio.sleep(2)
+    return {"ok": False, "error_code": -1, "description": "retries exhausted"}
 
-async def send_message(chat_id: int, text: str, reply_markup: dict | None = None) -> dict:
-    payload = {"chat_id": chat_id, "text": text}
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
+async def send_message(chat_id, text, kb=None):
+    payload = {"chat_id": chat_id, "text": text[:4000]}
+    if kb:
+        payload["reply_markup"] = {"inline_keyboard": kb}
     return await tg("sendMessage", payload)
 
-async def edit_message(chat_id: int, message_id: int, text: str,
-                       reply_markup: dict | None = None) -> None:
-    payload = {"chat_id": chat_id, "message_id": message_id, "text": text}
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-    await tg("editMessageText", payload)
+async def edit_message(chat_id, message_id, text, kb=None):
+    payload = {"chat_id": chat_id, "message_id": message_id, "text": text[:4000]}
+    if kb:
+        payload["reply_markup"] = {"inline_keyboard": kb}
+    return await tg("editMessageText", payload)
 
-async def answer_callback(cid: str, chat_id: int, text: str) -> None:
-    await tg("answerCallbackQuery", {"callback_query_id": cid, "text": text})
+async def answer_callback(callback_id, text=None):
+    return await tg("answerCallbackQuery", {"callback_query_id": callback_id, "text": text or ""})
 
-async def send_media(chat_id: int, path: Path, caption: str) -> None:
-    s = await _get_session()
-    suffix = path.suffix.lower()
-    field, mime = ("video", "video/mp4") if suffix in (".mp4", ".mkv", ".webm") else ("audio", "audio/mpeg")
-    form = aiohttp.FormData()
-    form.add_field("chat_id", str(chat_id))
-    form.add_field("caption", caption)
-    form.add_field(field, path.open("rb"), filename=path.name, content_type=mime)
-    async with s.post(f"{API}/send{field.capitalize()}", data=form) as r:
-        data = await r.json()
-    if not data.get("ok"):
-        form = aiohttp.FormData()
-        form.add_field("chat_id", str(chat_id))
-        form.add_field("caption", caption)
-        form.add_field("document", path.open("rb"), filename=path.name,
-                       content_type="application/octet-stream")
-        async with s.post(f"{API}/sendDocument", data=form) as r:
-            await r.json()
+async def report_error(chat_id, err):
+    log.error(f"Ошибка у {chat_id}: {err}")
+    for admin in ADMIN_IDS:
+        try:
+            await send_message(admin, t(admin, "err_report", user=chat_id, err=str(err)[:800]))
+        except Exception:
+            pass
+
+# ---------------------------------------------------------------- парсинг
+
+URL_RE = re.compile(r"https?://[^\s<>\"]+", re.IGNORECASE)
+DOMAIN_RE = re.compile(
+    r"https?://(?:[\w-]+\.)*(youtube\.com|youtu\.be|tiktok\.com|instagram\.com|instagr\.am)/\S+",
+    re.IGNORECASE,
+)
+FRAG_RE = re.compile(r"\b(\d{1,2}:)?\d{1,2}:\d{2}\s*-\s*(?:(\d{1,2}:)?\d{1,2}:\d{2})?")
+PLAYLIST_RE = re.compile(r"#(\d+)(?:\s*-\s*(\d+))?\b")
+
+def parse_links(text, limit=5):
+    urls, skipped = [], 0
+    for m in URL_RE.finditer(text or ""):
+        if DOMAIN_RE.match(m.group(0)):
+            if len(urls) < limit:
+                urls.append(m.group(0).rstrip(".,)"))
+            else:
+                skipped += 1
+    return urls, skipped
+
+def _ts(part):
+    parts = part.split(":")
+    parts = [int(p) for p in parts]
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    return parts[0]
+
+def parse_fragment(text):
+    """'1:20-2:05' -> (80, 125); '2:00-' -> (120, None); None если фрагмента нет."""
+    m = FRAG_RE.search(text or "")
+    if not m:
+        return None
+    start = _ts(m.group(0).split("-")[0].strip())
+    end_raw = m.group(0).split("-", 1)[1].strip()
+    end = _ts(end_raw) if end_raw else None
+    if end is not None and end <= start:
+        return None
+    return (start, end)
+
+def parse_playlist_index(text):
+    m = PLAYLIST_RE.search(text or "")
+    if not m:
+        return None
+    a = int(m.group(1))
+    b = int(m.group(2)) if m.group(2) else a
+    return (a, b) if b >= a >= 1 else None
 
 # ---------------------------------------------------------------- yt-dlp
 
-def yt_args(extra: list[str] | None = None) -> list[str]:
-    args = ["yt-dlp", "--no-warnings", "--no-playlist"]
+def _yt_env():
+    env = dict(os.environ)
     if FFMPEG:
-        args += ["--ffmpeg-location", FFMPEG]
-    if extra:
-        args += extra
-    return args
+        env["PATH"] = str(Path(FFMPEG).parent) + os.pathsep + env.get("PATH", "")
+    return env
 
-async def run_cmd(args: list[str], timeout: int = 240) -> subprocess.CompletedProcess:
-    proc = await asyncio.create_subprocess_exec(
-        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    try:
-        return await asyncio.wait_for(proc.communicate(), timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        raise
+def ytdlp_json(url, playlist_args):
+    args = [
+        "yt-dlp", "-J", "--no-warnings", "--no-check-certificates",
+        *playlist_args, "--", url,
+    ]
+    log.info(f"yt-dlp INFO: {' '.join(args)}")
+    p = subprocess.run(args, capture_output=True, text=True, timeout=120, env=_yt_env())
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or "yt-dlp failed").strip()[:400])
+    return json.loads(p.stdout)
 
-async def probe(url: str) -> dict:
-    proc = await run_cmd(yt_args(["-J", "--", url]), timeout=120)
-    out = (proc.stdout or b"").decode("utf-8", "replace")
-    if not out.strip():
-        raise RuntimeError("yt-dlp вернул пустой вывод")
-    return json.loads(out)
+def _pick_entries(info, rng):
+    entries = info.get("entries") or []
+    entries = [e for e in entries if e]
+    if not rng:
+        return entries[0] if entries else None
+    a, b = rng
+    picked = entries[a - 1:b]
+    return picked[0] if picked else (entries[0] if entries else None)
 
-def human_size(n) -> str:
-    if not n:
-        return "?"
-    n = float(n)
-    for unit in ("Б", "КБ", "МБ"):
-        if n < 1024:
-            return f"{n:.0f} {unit}" if unit == "Б" else f"{n:.1f} {unit}"
-        n /= 1024
-    return f"{n:.1f} ГБ"
+def build_format_menu(info):
+    """Из реального списка форматов собирает меню: лучшие варианты на каждое разрешение."""
+    formats = [f for f in (info.get("formats") or []) if f]
+    best_audio = None
+    for f in formats:
+        if f.get("vcodec") in (None, "none") and f.get("acodec") not in (None, "none"):
+            if best_audio is None or (f.get("abr") or 0) > (best_audio.get("abr") or 0):
+                best_audio = f
 
-def is_downloadable(f: dict) -> bool:
-    ext = (f.get("ext") or "").lower()
-    if ext in ("mhtml", "ttml", "srt", "vtt", "m3u8_txt"):
-        return False
-    if (f.get("format_note") or "").lower() in ("storyboard",):
-        return False
-    return f.get("vcodec") != "none" or f.get("acodec") != "none"
+    def fsize(f):
+        return f.get("filesize") or f.get("filesize_approx") or 0
 
-def pick_formats(info: dict, lang: str = "ru") -> list[dict]:
-    """Один лучший формат на каждое разрешение. Приоритет — со звуком."""
-    fmts = [f for f in info.get("formats", []) if is_downloadable(f) and f.get("vcodec") != "none"]
-    best: dict[int, dict] = {}
-    for f in fmts:
-        h = f.get("height") or 0
-        if not h:
+    heights = {}
+    for f in formats:
+        note = (f.get("format_note") or "").lower()
+        ext = (f.get("ext") or "").lower()
+        vcodec = f.get("vcodec")
+        acodec = f.get("acodec")
+        if "storyboard" in note or ext == "mhtml":
             continue
-        cur = best.get(h)
-        size = f.get("filesize") or f.get("filesize_approx") or 0
-        cur_size = (cur.get("filesize") or cur.get("filesize_approx") or 0) if cur else 0
-        cur_audio = (cur.get("acodec") != "none") if cur else False
-        has_audio = f.get("acodec") != "none"
-        if cur is None or (has_audio and not cur_audio) or (has_audio == cur_audio and size > cur_size):
-            best[h] = f
-    return sorted(best.values(), key=lambda f: -f["height"])[:8]
+        if vcodec in (None, "none") and acodec in (None, "none"):
+            continue
+        if vcodec in (None, "none"):
+            continue
+        h = f.get("height")
+        if not h or h > 2160:
+            continue
+        combined = acodec not in (None, "none")
+        cand = heights.get(h)
+        score = (1 if combined else 0, f.get("tbr") or 0)
+        if cand is None or score > cand[0]:
+            size = fsize(f)
+            if not combined and best_audio:
+                size += fsize(best_audio)
+            heights[h] = (score, f, combined, size)
 
-def format_button(f: dict, lang: str) -> tuple[str, str]:
-    h = f.get("height", 0)
-    has_audio = f.get("acodec") != "none"
-    size = f.get("filesize") or f.get("filesize_approx") or 0
-    fps = f.get("fps")
-    label = f"🎬 {h}p"
-    if fps and fps not in (25, 30):
-        label += f"{fps}"
-    label += f" · {t(lang, 'with_sound') if has_audio else t(lang, 'video_only')}"
-    if size:
-        label += f" · {human_size(size)}"
-    return label, f"dl:{f['format_id']}:{int(not has_audio)}"
-
-def merge_needed(f: dict) -> bool:
-    return f.get("acodec") == "none"
-
-def quality_keyboard(lang: str, info: dict) -> dict:
-    rows = []
-    for f in pick_formats(info, lang):
-        label, _ = format_button(f, lang)
-        rows.append([{"text": label,
-                      "callback_data": f"dl:{f['format_id']}:{int(merge_needed(f))}"}])
-    rows.append([{"text": "🎧 MP3 320", "callback_data": "audio:a320"},
-                 {"text": "🎧 MP3 192", "callback_data": "audio:a192"}])
-    rows.append([{"text": "🎧 M4A", "callback_data": "audio:m4a"}])
-    return {"inline_keyboard": rows}
-
-def lang_keyboard() -> dict:
-    return {"inline_keyboard": [[
-        {"text": "🇷🇺 Русский", "callback_data": "lang:ru"},
-        {"text": "🇬🇧 English", "callback_data": "lang:en"},
-    ]]}
-
-def clean_old(stats: dict) -> None:
-    now = time.time()
-    for key in list(stats):
-        stats[key] = [ts for ts in stats[key] if now - ts < 3600]
-        if not stats[key]:
-            del stats[key]
-
-# ---------------------------------------------------------------- скачивание
-
-tasks: dict[int, dict] = {}
-
-async def download_worker(chat_id: int, url: str, lang: str,
-                          selector: str, to_audio: bool) -> None:
-    TMP_DIR.mkdir(parents=True, exist_ok=True)
-    db = await load_db()
-    clean_old(db.setdefault("stats", {}).setdefault(str(chat_id), []))
-    db["stats"][str(chat_id)].append(time.time())
-    db.setdefault("total", {})[str(chat_id)] = db.get("total", {}).get(str(chat_id), 0) + 1
-    await save_db(db)
-
-    out_tmpl = str(TMP_DIR / f"{chat_id}_{uuid.uuid4().hex[:8]}.%(ext)s")
-    if to_audio:
-        if selector == "m4a":
-            fmt, extra = "bestaudio[ext=m4a]/bestaudio", []
+    menu = []
+    for h in sorted(heights, reverse=True):
+        score, f, combined, size = heights[h]
+        if combined:
+            selector = str(f["format_id"])
+        elif best_audio:
+            selector = f"{f['format_id']}+{best_audio['format_id']}"
         else:
-            q = "0" if selector == "a320" else "192k"
-            fmt, extra = "bestaudio/best", ["-x", "--audio-format", "mp3", "--audio-quality", q]
-        args = yt_args(["-f", fmt, *extra, "-o", out_tmpl, "--newline", "--no-part", "--", url])
+            selector = str(f["format_id"])
+        mb = round(size / (1024 * 1024)) if size else 0
+        note = "🔊 " + ("+" if not combined else "")  # placeholders replaced below
+        label = f"{h}p · {mb} МБ · {'со звуком' if combined else 'без звука — склею'}"
+        menu.append({"label": label, "selector": selector, "direct_url": f.get("url") or "", "mb": mb})
+    return menu[:8]
+
+AUDIO_OPTIONS = [
+    ("mp3_320", "🎵 MP3 320 kbps"),
+    ("mp3_192", "🎵 MP3 192 kbps"),
+    ("m4a", "🎵 M4A (оригинал)"),
+]
+
+def ytdlp_download(job, selector=None, audio=None):
+    outdir = TMP_DIR / job["id"]
+    outdir.mkdir(parents=True, exist_ok=True)
+    out = outdir / "%(title).80B.%(ext)s"
+    args = ["yt-dlp", "--no-warnings", "--no-check-certificates", "--newline",
+            "--ffmpeg-location", FFMPEG or "ffmpeg", "-N", "4",
+            "-o", str(out)]
+    if audio:
+        args += ["-f", "bestaudio/best", "-x", "--audio-format", audio["fmt"]]
+        if audio["fmt"] == "mp3":
+            args += ["--audio-quality", audio["quality"]]
+        if job.get("frag"):
+            args += ["--download-sections", f"*{job['frag'][0]}-{job['frag'][1] or ''}",
+                     "--force-keyframes-at-cuts"]
     else:
-        args = yt_args(["-f", selector, "-o", out_tmpl, "--newline", "--no-part", "--", url])
+        args += ["-f", selector or "bv*+ba/b"]
+        if job.get("frag"):
+            args += ["--download-sections", f"*{job['frag'][0]}-{job['frag'][1] or ''}",
+                     "--force-keyframes-at-cuts"]
+    args += ["--", job["url"]]
+    log.info(f"yt-dlp DL: {' '.join(args)}")
+    return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, env=_yt_env())
 
-    LOG.info("yt-dlp: %s", " ".join(args))
-    status = await send_message(chat_id, t(lang, "processing"))
-    mid = status.get("result", {}).get("message_id")
+def find_result_file(outdir):
+    files = [p for p in Path(outdir).iterdir() if p.is_file() and not p.name.endswith(".part")]
+    return max(files, key=lambda p: p.stat().st_size) if files else None
 
-    proc = await asyncio.create_subprocess_exec(
-        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    tasks[chat_id] = {"proc": proc, "cancelled": False}
+# ---------------------------------------------------------------- задачи
 
-    last_edit = 0.0
-    try:
-        async for raw in proc.stdout:
-            line = raw.decode("utf-8", "replace").strip()
-            m = re.search(r"(\d+(?:\.\d+)?)%.*?at\s+([\d.~]+[KMG]iB/s)", line)
-            now = time.time()
-            if m and mid and now - last_edit > 3:
-                last_edit = now
-                try:
-                    await edit_message(chat_id, mid, t(lang, "downloading", pct=m.group(1), speed=m.group(2)))
-                except Exception:
-                    pass
-        if tasks.get(chat_id, {}).get("cancelled"):
-            if mid:
-                await edit_message(chat_id, mid, t(lang, "cancelled"))
-            return
-        await proc.wait()
-        if proc.returncode != 0:
-            err = (await proc.stderr.read()).decode("utf-8", "replace")[-500:]
-            LOG.error("yt-dlp rc=%s: %s", proc.returncode, err)
-            if mid:
-                await edit_message(chat_id, mid, t(lang, "failed"))
-            return
+JOBS = {}
+ACTIVE = {}  # chat_id -> job_id
 
-        files = [p for p in TMP_DIR.glob(f"{chat_id}_*")
-                 if p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".opus")]
-        if not files:
-            if mid:
-                await edit_message(chat_id, mid, t(lang, "failed"))
-            return
-        files.sort(key=lambda p: p.stat().st_mtime)
-        path = files[-1]
-        if path.stat().st_size > 50 * 1024 * 1024:
-            if mid:
-                await edit_message(chat_id, mid, t(lang, "too_big"))
-        else:
-            await send_media(chat_id, path, url)
-            if mid:
-                await edit_message(chat_id, mid, t(lang, "done"))
-        for p in TMP_DIR.glob(f"{chat_id}_*"):
-            try:
-                p.unlink()
-            except OSError:
-                pass
-    finally:
-        tasks.pop(chat_id, None)
+def new_job(chat_id, url, frag, lang):
+    jid = uuid.uuid4().hex[:8]
+    JOBS[jid] = {
+        "id": jid, "chat_id": chat_id, "url": url, "frag": frag,
+        "lang": lang, "cancel": False,
+    }
+    return JOBS[jid]
 
-# ---------------------------------------------------------------- обработка
+# ---------------------------------------------------------------- обработчики
 
-async def handle_link(chat_id: int, lang: str, url: str) -> None:
-    db = await load_db()
-    clean_old(db.setdefault("stats", {}).setdefault(str(chat_id), []))
-    if len(db["stats"][str(chat_id)]) >= MAX_PER_HOUR:
-        await send_message(chat_id, t(lang, "limit", n=MAX_PER_HOUR))
-        return
-    db.setdefault("pending", {})[str(chat_id)] = {"url": url}
-    await save_db(db)
+def lang_kb():
+    return [[{"text": "🇷🇺 Русский", "callback_data": "lang:ru"},
+             {"text": "🇬🇧 English", "callback_data": "lang:en"}]]
 
-    status = await send_message(chat_id, t(lang, "processing"))
-    mid = status.get("result", {}).get("message_id")
-    try:
-        info = await probe(url)
-    except Exception as e:
-        LOG.error("probe failed: %s", e)
-        await edit_message(chat_id, mid, t(lang, "failed")) if mid else await send_message(chat_id, t(lang, "failed"))
-        return
+async def handle_start(chat_id):
+    await send_message(chat_id, L[get_lang(chat_id)]["choose_lang"], kb=lang_kb())
 
-    duration = info.get("duration") or 0
-    if duration > MAX_DURATION:
-        await edit_message(chat_id, mid, t(lang, "too_long", n=MAX_DURATION // 60)) if mid else await send_message(chat_id, t(lang, "too_long", n=MAX_DURATION // 60))
-        return
+async def handle_lang_callback(chat_id, callback_id, value):
+    set_lang(chat_id, value)
+    await answer_callback(callback_id, t(chat_id, "lang_set"))
+    await send_message(chat_id, t(chat_id, "welcome"))
 
-    if not pick_formats(info, lang):
-        await edit_message(chat_id, mid, t(lang, "no_formats")) if mid else await send_message(chat_id, t(lang, "no_formats"))
-        return
-
-    if mid:
-        await edit_message(chat_id, mid, t(lang, "quality"), quality_keyboard(lang, info))
-    else:
-        await send_message(chat_id, t(lang, "quality"), quality_keyboard(lang, info))
-
-async def handle_callback(data: str, chat_id: int, mid: int, cid: str) -> None:
-    db = await load_db()
-    lang = db.get("langs", {}).get(str(chat_id), "ru")
-    pending = db.get("pending", {}).get(str(chat_id), {}).get("url")
-
-    if data.startswith("lang:"):
-        lang = data[5:]
-        db.setdefault("langs", {})[str(chat_id)] = lang
-        db.get("pending", {}).pop(str(chat_id), None)
-        await save_db(db)
-        await answer_callback(cid, chat_id, "")
-        await edit_message(chat_id, mid, t(lang, "chosen"))
-        return
-
-    if pending is None:
-        await answer_callback(cid, chat_id, t(lang, "only_links"))
-        return
-
-    if data.startswith("dl:"):
-        _, fid, need_merge = data.split(":")
-        await answer_callback(cid, chat_id, "")
-        sel = f"{fid}+bestaudio" if need_merge == "1" else fid
-        await download_worker(chat_id, pending, lang, sel, False)
-    elif data.startswith("audio:"):
-        await answer_callback(cid, chat_id, "")
-        await download_worker(chat_id, pending, lang, data.split(":")[1], True)
-
-async def on_update(update: dict) -> None:
-    if update.get("callback_query"):
-        cb = update["callback_query"]
-        await handle_callback(cb["data"], cb["message"]["chat"]["id"],
-                              cb["message"]["message_id"], cb["id"])
-        return
-
-    msg = update.get("message") or update.get("edited_message") or {}
-    chat_id = msg.get("chat", {}).get("id")
-    if not chat_id:
-        return
-    text = (msg.get("text") or "").strip()
-
-    db = await load_db()
-    lang = db.get("langs", {}).get(str(chat_id), "ru")
-
+async def handle_message(msg):
+    chat_id = msg["chat"]["id"]
+    text = msg.get("text") or ""
     if text.startswith("/start"):
-        await send_message(chat_id, t(lang, "choose"), lang_keyboard())
+        await handle_start(chat_id)
         return
     if text.startswith("/lang"):
-        await send_message(chat_id, t(lang, "choose"), lang_keyboard())
-        return
-    if text.startswith("/help"):
-        await send_message(chat_id, t(lang, "help"))
+        await handle_start(chat_id)
         return
     if text.startswith("/stats"):
-        stats = db.get("stats", {}).get(str(chat_id), [])
-        await send_message(chat_id, t(lang, "stats", n=len(stats), limit=MAX_PER_HOUR,
-                                      total=db.get("total", {}).get(str(chat_id), 0)))
+        used = len(DB.get("rate", {}).get(str(chat_id), []))
+        await send_message(chat_id, t(chat_id, "stats", n=DB.get("stats", 0), used=used, max=MAX_PER_HOUR))
         return
     if text.startswith("/cancel"):
-        task = tasks.get(chat_id)
-        if task:
-            task["cancelled"] = True
-            try:
-                task["proc"].kill()
-            except ProcessLookupError:
-                pass
+        jid = ACTIVE.get(chat_id)
+        if jid and jid in JOBS:
+            JOBS[jid]["cancel"] = True
+            await send_message(chat_id, t(chat_id, "cancelled"))
         else:
-            await send_message(chat_id, t(lang, "cancelled"))
+            await send_message(chat_id, t(chat_id, "nothing_to_cancel"))
+        return
+    if text.startswith("/"):
+        await send_message(chat_id, t(chat_id, "only_start"))
         return
 
-    m = DOMAIN_RE.search(text)
-    if m:
-        await handle_link(chat_id, lang, m.group(0))
+    urls, skipped = parse_links(text)
+    if not urls:
+        await send_message(chat_id, t(chat_id, "bad_link"))
+        return
+    if skipped:
+        await send_message(chat_id, t(chat_id, "too_many"))
+    if not check_limit(chat_id):
+        await send_message(chat_id, t(chat_id, "limit"))
         return
 
-    await send_message(chat_id, t(lang, "only_links"))
+    frag = parse_fragment(text)
+    playlist = parse_playlist_index(text)
+
+    notice = await send_message(chat_id, t(chat_id, "getting_info"))
+    for url in urls:
+        try:
+            playlist_args = ["--yes-playlist"] if playlist else ["--no-playlist"]
+            info = ytdlp_json(url, playlist_args)
+            if info.get("entries"):
+                entry = _pick_entries(info, playlist)
+                if not entry:
+                    continue
+                info = entry
+            dur = info.get("duration") or 0
+            if dur and dur > MAX_DURATION:
+                await send_message(chat_id, t(chat_id, "too_long"))
+                continue
+            menu = build_format_menu(info)
+            if not menu:
+                await send_message(chat_id, t(chat_id, "failed", err="нет доступных форматов"))
+                continue
+            job = new_job(chat_id, info.get("webpage_url") or url, frag, get_lang(chat_id))
+            job["info"] = {"title": info.get("title", ""), "duration": dur}
+            job["menu_cached"] = menu
+            kb = [[{"text": m["label"], "callback_data": f"fmt:{job['id']}:{i}"}]
+                  for i, m in enumerate(menu)]
+            audio_rows = [[{"text": lbl, "callback_data": f"aud:{job['id']}:{key}"}]
+                          for key, lbl in AUDIO_OPTIONS]
+            caption = t(chat_id, "formats")
+            if frag:
+                caption += "\n" + t(chat_id, "frag_note", frag=f"{frag[0]}-{frag[1] or ''}")
+            if playlist:
+                caption += "\n" + t(chat_id, "playlist_note", n=playlist[0])
+            await send_message(chat_id, caption, kb=kb + audio_rows)
+        except Exception as e:
+            await report_error(chat_id, e)
+            await send_message(chat_id, t(chat_id, "failed", err=str(e)[:300]))
+    if notice.get("ok"):
+        try:
+            await tg("deleteMessage", {"chat_id": chat_id, "message_id": notice["result"]["message_id"]})
+        except Exception:
+            pass
+
+async def run_download(job, selector=None, audio=None):
+    chat_id = job["chat_id"]
+    ACTIVE[chat_id] = job["id"]
+    proc = None
+    try:
+        proc = ytdlp_download(job, selector, audio)
+        outdir = TMP_DIR / job["id"]
+        last_edit = 0.0
+        last_pct = -1
+        for line in proc.stdout:
+            if job["cancel"]:
+                proc.terminate()
+                await send_message(chat_id, t(chat_id, "cancelled"))
+                return
+            m = re.search(r"\[download\]\s+(\d{1,3}(?:\.\d)?)%", line)
+            if m:
+                pct = int(float(m.group(1)))
+                now = time.time()
+                if pct >= last_pct + 5 and now - last_edit >= 4:
+                    last_pct, last_edit = pct, now
+                    await edit_message(chat_id, job["status_msg"], t(chat_id, "downloading", pct=f"{pct}%"))
+        proc.wait(timeout=600)
+        if proc.returncode != 0:
+            raise RuntimeError("yt-dlp завершился с ошибкой")
+        path = find_result_file(outdir)
+        if not path:
+            raise RuntimeError("файл не найден после скачивания")
+        size_mb = path.stat().st_size / (1024 * 1024)
+        if size_mb > 50:
+            await send_message(chat_id, t(chat_id, "too_big", url=job["url"]))
+        else:
+            await upload_file(chat_id, path)
+        bump_stats(chat_id)
+    except Exception as e:
+        if not job["cancel"]:
+            await report_error(chat_id, e)
+            await send_message(chat_id, t(chat_id, "failed", err=str(e)[:300]))
+    finally:
+        if proc and proc.poll() is None:
+            proc.terminate()
+        ACTIVE.pop(chat_id, None)
+        shutil.rmtree(TMP_DIR / job["id"], ignore_errors=True)
+
+async def upload_file(chat_id, path):
+    s = await _get_session()
+    kind = "audio" if path.suffix.lower() in (".mp3", ".m4a", ".opus") else "video"
+    method = "sendAudio" if kind == "audio" else "sendVideo"
+    field = "audio" if kind == "audio" else "video"
+    data = {"chat_id": str(chat_id)}
+    if kind == "video":
+        data["supports_streaming"] = "true"
+    form = web.FormData()
+    for k, v in data.items():
+        form.add_field(k, v)
+    with open(path, "rb") as f:
+        form.add_field(field, f, filename=path.name)
+        async with s.post(f"{API}/{method}", data=form) as r:
+            resp = await r.json(content_type=None)
+    if not (isinstance(resp, dict) and resp.get("ok")):
+        # запасной путь — документом
+        form2 = web.FormData()
+        form2.add_field("chat_id", str(chat_id))
+        with open(path, "rb") as f2:
+            form2.add_field("document", f2, filename=path.name)
+            async with s.post(f"{API}/sendDocument", data=form2) as r2:
+                resp2 = await r2.json(content_type=None)
+        if not (isinstance(resp2, dict) and resp2.get("ok")):
+            raise RuntimeError(f"не удалось отправить файл: {resp2}")
+
+async def handle_callback(cb):
+    data = cb.get("data") or ""
+    chat_id = cb["message"]["chat"]["id"]
+    message_id = cb["message"]["message_id"]
+    if data.startswith("lang:"):
+        await handle_lang_callback(chat_id, cb["id"], data.split(":", 1)[1])
+        return
+    parts = data.split(":")
+    if len(parts) < 3:
+        await answer_callback(cb["id"])
+        return
+    jid, arg = parts[1], ":".join(parts[2:])
+    job = JOBS.get(jid)
+    if not job:
+        await answer_callback(cb["id"], t(chat_id, "nothing_to_cancel"))
+        return
+    await answer_callback(cb["id"])
+    job["status_msg"] = message_id
+    if data.startswith("fmt:"):
+        menu = job.get("menu") or []
+        try:
+            idx = int(arg)
+            sel = job["menu_cached"][idx]["selector"]
+            direct = job["menu_cached"][idx]["direct_url"]
+            job["direct_url"] = direct
+        except Exception:
+            return
+        asyncio.create_task(run_download(job, selector=sel))
+    elif data.startswith("aud:"):
+        mapping = {"mp3_320": ("mp3", "320K"), "mp3_192": ("mp3", "192K"), "m4a": ("m4a", None)}
+        if arg not in mapping:
+            return
+        fmt, quality = mapping[arg]
+        asyncio.create_task(run_download(job, audio={"fmt": fmt, "quality": quality}))
 
 # ---------------------------------------------------------------- веб-сервер
 
-async def webhook_handler(request: web.Request) -> web.Response:
-    if not request.path.endswith(WEBHOOK_PATH):
+def _check_webhook_path(path):
+    secret = BOT_TOKEN.split(":")[0] if ":" in BOT_TOKEN else ""
+    p = path.strip("/")
+    if secret and p.endswith(secret):
+        return True
+    return "webhook" in p.lower()
+
+async def webhook_handler(request):
+    if not _check_webhook_path(request.path):
         return web.Response(status=404, text="not found")
     try:
         update = await request.json()
-        asyncio.get_running_loop().create_task(on_update(update))
+    except Exception:
+        return web.Response(status=400, text="bad json")
+    asyncio.create_task(dispatch_update(update))
+    return web.Response(status=200, text="ok")
+
+async def health_handler(request):
+    return web.Response(status=200, text="ok")
+
+async def dispatch_update(update):
+    try:
+        if "message" in update:
+            await handle_message(update["message"])
+        elif "callback_query" in update:
+            await handle_callback(update["callback_query"])
     except Exception as e:
-        LOG.exception("update handling error: %s", e)
-    return web.Response(text="ok")
+        chat = (update.get("message") or {}).get("chat", {}) or {}
+        await report_error(chat.get("id", 0), e)
 
-async def health(request: web.Request) -> web.Response:
-    return web.Response(text="ok")
+# ---------------------------------------------------------------- long polling
 
-async def main() -> None:
-    TMP_DIR.mkdir(parents=True, exist_ok=True)
-    LOG.info("ffmpeg: %s", FFMPEG or "не найден")
+async def long_polling():
+    offset = 0
+    while True:
+        data = await tg("getUpdates", {"offset": offset, "timeout": 25})
+        if data.get("ok"):
+            for upd in data.get("result", []):
+                offset = upd["update_id"] + 1
+                await dispatch_update(upd)
+        else:
+            await asyncio.sleep(3)
+
+# ---------------------------------------------------------------- main
+
+async def main():
+    log.info(f"BOT_TOKEN: {mask_token(BOT_TOKEN)}")
+    if not BOT_TOKEN:
+        log.critical("BOT_TOKEN не задан! Добавь переменную окружения BOT_TOKEN в панели Bothost.")
+        sys.exit(1)
 
     me = await tg("getMe")
-    bot_name = me.get("result", {}).get("username", "?")
-    LOG.info("Бот @%s запущен", bot_name)
+    if not me.get("ok"):
+        code = me.get("error_code")
+        if code == 401:
+            log.critical(
+                "Telegram вернул 401 Unauthorized — токен неверный или отозван. "
+                "Проверь BOT_TOKEN: возьми свежий токен в @BotFather (/mybots → API Token → Copy) "
+                "и впиши его в переменную окружения BOT_TOKEN без кавычек и лишних символов."
+            )
+            sys.exit(1)
+        log.warning(f"getMe не ответил ({me}), пробую продолжить")
 
-    base_url = None
-    for var in ("WEBHOOK_URL", "PUBLIC_URL", "BASE_URL", "BOT_URL", "APP_URL"):
-        if os.getenv(var):
-            base_url = os.getenv(var).rstrip("/")
-            break
+    username = (me.get("result") or {}).get("username", "?")
+    log.info(f"ffmpeg: {FFMPEG or 'не найден'}")
+    log.info(f"Бот @{username} запущен")
 
     app = web.Application()
-    app.router.add_post(f"/{WEBHOOK_PATH}", webhook_handler)
-    app.router.add_post(f"/{WEBHOOK_PATH}/{{tail:.*}}", webhook_handler)
-    app.router.add_get("/health", health)
-
-    if base_url:
-        hook = f"{base_url}/{WEBHOOK_PATH}"
-        await tg("deleteWebhook", {})
-        res = await tg("setWebhook", {"url": hook, "allowed_updates": ["message", "callback_query"]})
-        LOG.info("Вебхук: %s -> %s", hook, res)
-    else:
-        await tg("deleteWebhook", {})
-        LOG.info("Вебхук не задан — включаю long polling")
+    app.router.add_post("/{tail:.*}", webhook_handler)
+    app.router.add_get("/", health_handler)
+    app.router.add_get("/health", health_handler)
 
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", 8080)
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    LOG.info("Веб-сервер слушает порт 8080")
+    log.info(f"Веб-сервер слушает порт {PORT}")
 
-    if not base_url:
-        offset = 0
-        while True:
-            try:
-                res = await tg("getUpdates", {"offset": offset, "timeout": 30,
-                                              "allowed_updates": ["message", "callback_query"]})
-                for upd in res.get("result", []):
-                    offset = upd["update_id"] + 1
-                    asyncio.get_running_loop().create_task(on_update(upd))
-            except Exception as e:
-                LOG.error("getUpdates error: %s", e)
-                await asyncio.sleep(3)
+    if BASE_URL:
+        await tg("deleteWebhook")
+        hook = f"{BASE_URL}/webhook/{BOT_TOKEN.split(':')[0]}"
+        res = await tg("setWebhook", {"url": hook, "drop_pending_updates": True,
+                                      "allowed_updates": ["message", "callback_query"]})
+        log.info(f"Вебхук: {hook} -> {res.get('description', 'ok') if not res.get('ok') else 'установлен'}")
+        await asyncio.Event().wait()
+    else:
+        log.info("Базовый URL не найден — включаю long polling")
+        await long_polling()
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit) as e:
+        if isinstance(e, SystemExit) and e.code not in (0, None):
+            raise
+        log.info("Остановка")
