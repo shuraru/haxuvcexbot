@@ -1,2 +1,4 @@
-aiohttp
-faster-whisper
+aiohttp>=3.9
+faster-whisper>=1.0
+python-dotenv
+imageio-ffmpeg
